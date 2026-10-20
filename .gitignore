@@ -2,3 +2,4 @@ build/
 */build/
 
 /tests/.venv
+/tests/__pycache__/

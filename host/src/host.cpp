@@ -1,69 +1,98 @@
 // host/src/host.cpp
 #include "host.hpp"
-#include "stb_image_resize2.h"
 
 #include <cstring>
 #include <algorithm>
 #include <iostream>
+#include <format>
 
 #include <chrono>
 
 constexpr size_t MAX_MTU_PAYLOAD = 1200;
 
+// When the screen is static nothing new is encoded or sent, except for this periodic re-send of the
+// last frame: UDP gives no delivery guarantee, so a lost frame would otherwise stay on screen indefinitely
+constexpr auto STATIC_REFRESH_INTERVAL = std::chrono::milliseconds(500);
+
 BitStreamHost::BitStreamHost(
-    size_t resized_width, 
-    size_t resized_height, 
+    size_t resized_width,
+    size_t resized_height,
     const std::vector<Device>& devices,
     uint8_t jpeg_quality,
     uint16_t host_listen_port
 ) : network(devices, host_listen_port),
-    resized_width(resized_width), 
-    resized_height(resized_height), 
-    jpeg_quality(jpeg_quality) 
+    resized_width(resized_width),
+    resized_height(resized_height),
+    jpeg_quality(jpeg_quality)
 {
-    this->canvas.init();
-    std::tie(original_width, original_height) = this->canvas.get_master_resolution();
-
-    this->view = ImageView2D<const uint8_t>(
-        this->canvas.get_master_buffer_ptr(), 
-        this->original_width, 
-        this->original_height
-    );
-    
-    // Allocate RGB888 downsample buffer
-    this->low_res.resize(this->resized_width * this->resized_height * 3);
+    // Scaler + encoder are built in tick() once the canvas has a device (and rebuilt whenever it resets)
+    if (!this->canvas.init()) {
+        std::cerr << "[BitStreamHost] Canvas initialization failed, will retry on capture.\n";
+    }
 }
 
-void BitStreamHost::tick() { // this captures and resizing populating the low_res buffer
+void BitStreamHost::tick() { // captures and scales on the GPU, result stays in the scaler's texture
     bool new_frame = this->canvas.capture_frame();
+    this->captured_new_frame = false;
+
+    // (Re)build the GPU pipeline on first use, or after the canvas re-initialised (access loss,
+    // resolution change...): every device/texture fetched before a generation change is stale.
+    // A failed build is only retried on the next generation, so it doesn't spam every frame.
+    if (this->canvas.generation() != this->pipeline_generation) {
+        this->pipeline_generation = this->canvas.generation();
+        this->has_scaled_frame = false;
+        this->jpeg_frame = {};
+
+        const auto& monitors = this->canvas.get_monitor_offsets();
+        auto device = this->canvas.get_device();
+        if (monitors.empty() || !device) {   // canvas not up yet, capture_frame() keeps retrying
+            this->pipeline_ready = false;
+            return;
+        }
+
+        // NV12 output is already 4:2:0, so the JPEG gets subsampled chroma (~2.7x smaller than BGRA/4:4:4)
+        this->pipeline_ready =
+            this->scaler.init(device.Get(), {
+                static_cast<uint32_t>(monitors[0].width),   // primary monitor only
+                static_cast<uint32_t>(monitors[0].height),
+                static_cast<uint32_t>(this->resized_width),
+                static_cast<uint32_t>(this->resized_height),
+                vkit::ColorFormat::NV12
+            }) &&
+            this->encoder.init(device.Get(), {
+                static_cast<uint32_t>(this->resized_width),
+                static_cast<uint32_t>(this->resized_height),
+                static_cast<int>(this->jpeg_quality),
+                vkit::JpegInputFormat::NV12
+            });
+
+        if (!this->pipeline_ready) {
+            std::cerr << "[BitStreamHost] GPU scale/encode pipeline initialization failed.\n";
+            return;
+        }
+
+        std::cout << std::format("[BitStreamHost] Pipeline ready: {}x{} -> {}x{} NV12, JPEG Q{}\n",
+            monitors[0].width, monitors[0].height, this->resized_width, this->resized_height, this->jpeg_quality);
+    }
 
     if (new_frame) {
-        // Resize the captured frame to the desired dimensions
-        stbir_resize_uint8_linear(
-            this->view.data,            // returns the underlying pointer to the data (similar to .data() for vectors and other STLs)
-            this->original_width,       // original width of the captured frame
-            this->original_height,      // original height of the captured frame
-            0,                          // stride in bytes (0 means tightly packed)
-            this->low_res.data(),       // pointer to the output buffer where the resized image will be stored
-            this->resized_width,        // desired width of the resized frame
-            this->resized_height,       // desired height of the resized frame
-            0,                          // stride in bytes for the output buffer (0 means tightly packed)
-            STBIR_RGB                   // specifies the pixel layout (3 for RGB format since our buffer is in RGB format)
-        );
-    } 
-    // else reuse old buffer (i.e. low_res) if capture fails, this is to avoid returning empty buffer to the user
+        auto frame = this->canvas.get_frame_texture(0);
+        if (frame && this->scaler.scale_frame(this->canvas.get_context().Get(), frame.Get())) {
+            this->has_scaled_frame = true;
+            this->captured_new_frame = true;
+        }
+    }
+    // else keep the last scaled frame (and its JPEG) for periodic refreshes
 }
 
 void BitStreamHost::setup_payload() {
-    // Wrap downsampled low_res in ImageView2D for encoder
-    ImageView2D<const uint8_t> frame_view(
-        this->low_res.data(), 
-        this->resized_width, 
-        this->resized_height
-    );
+    if (!this->pipeline_ready || !this->has_scaled_frame) {
+        this->jpeg_frame = {};
+        return;
+    }
 
-    // Encode frame to JPEG
-    this->jpeg_frame = JPEG::encode(frame_view, this->jpeg_quality);
+    // Encode straight from VRAM; only the compressed JPEG lands in RAM
+    this->jpeg_frame = this->encoder.encode_texture(this->scaler.get_scaled_texture().Get());
 }
 
 bool BitStreamHost::send_payload() {
@@ -71,7 +100,7 @@ bool BitStreamHost::send_payload() {
 
     this->frame_sequence_id++;
     
-    const uint8_t* payload_data = this->jpeg_frame.ptr();
+    const uint8_t* payload_data = this->jpeg_frame.data();
     size_t total_bytes = this->jpeg_frame.size();
 
     size_t sent = 0;
@@ -105,41 +134,61 @@ bool BitStreamHost::send_payload() {
     return true;
 }
 
-// void BitStreamHost::step() {
-//     this->tick();
-//     this->setup_payload();
-//     this->send_payload();
-//     this->network.poll();
-// }
-
-
 void BitStreamHost::step() {
-    using namespace std::chrono;
+    using clock = std::chrono::steady_clock;
+    auto ms = [](clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
 
-    auto t0 = high_resolution_clock::now();
-    this->tick(); // DXGI capture + downsample
-    auto t1 = high_resolution_clock::now();
+    auto t0 = clock::now();
+    this->tick(); // DXGI capture + GPU scale
+    auto t1 = clock::now();
+    this->stats.steps++;
+    this->stats.capture.add(ms(t1 - t0));
 
-    this->setup_payload(); // JPEG encode
-    auto t2 = high_resolution_clock::now();
+    // Only encode when the screen changed; otherwise the previous JPEG is still valid for a refresh
+    bool refresh = false;
+    if (this->captured_new_frame) {
+        this->setup_payload(); // GPU JPEG encode
+        this->stats.encode.add(ms(clock::now() - t1));
+        this->stats.new_captures++;
+    } else {
+        refresh = t1 - this->last_send_time >= STATIC_REFRESH_INTERVAL;
+    }
 
-    this->send_payload(); // Network send
-    auto t3 = high_resolution_clock::now();
+    bool sent = false;
+    if (this->captured_new_frame || refresh) {
+        auto t2 = clock::now();
+        sent = this->send_payload();
+        auto t3 = clock::now();
+        if (sent) {
+            this->last_send_time = t3;
+            this->stats.send.add(ms(t3 - t2));
+        }
+    }
 
     this->network.poll();
 
-    // Print breakdown every 60 frames
-    static int frame_counter = 0;
-    if (++frame_counter % 60 == 0) {
-        double cap_ms = duration<double, std::milli>(t1 - t0).count();
-        double enc_ms = duration<double, std::milli>(t2 - t1).count();
-        double net_ms = duration<double, std::milli>(t3 - t2).count();
-
-        std::cout << "[Profile] Capture+Resize: " << cap_ms << "ms"
-                  << " | JPEG Encode: " << enc_ms << "ms"
-                  << " | UDP Send: " << net_ms << "ms"
-                  << " | Total: " << (cap_ms + enc_ms + net_ms) << "ms\n";
+    if (sent) {
+        if (refresh) this->stats.refreshes++;
+        this->stats.frames_sent++;
+        size_t chunks = (this->jpeg_frame.size() + MAX_MTU_PAYLOAD - 1) / MAX_MTU_PAYLOAD;
+        this->stats.bytes_sent += this->jpeg_frame.size() + chunks * sizeof(PacketHeader);
     }
+}
+
+std::string HostStats::format(double elapsed_sec) const {
+    double avg_kb = this->frames_sent ? (this->bytes_sent / 1024.0) / this->frames_sent : 0.0;
+    auto timing = [](const Timing& t) { return std::format("{:5.2f}/{:5.2f}", t.avg_ms(), t.max_ms); };
+
+    // Timings are averaged over the steps that actually did that stage (encode/send are skipped on a static screen)
+    // e.g. [Host] 12.0 fps |   6.41 Mbps |  64.9 KB/frame | new 10/60 +2 refresh | ms avg/max  capture  0.30/ 2.13  encode  1.68/ 3.45  send  1.02/ 2.94
+    return std::format(
+        "[Host] {:4.1f} fps | {:6.2f} Mbps | {:5.1f} KB/frame | new {:>2}/{:<2} +{} refresh | ms avg/max  capture {}  encode {}  send {}",
+        this->frames_sent / elapsed_sec,
+        (this->bytes_sent * 8.0) / (elapsed_sec * 1'000'000.0),
+        avg_kb,
+        this->new_captures, this->steps, this->refreshes,
+        timing(this->capture), timing(this->encode), timing(this->send)
+    );
 }
 
 size_t BitStreamHost::poll_inputs(std::span<uint8_t> out_buffer) {

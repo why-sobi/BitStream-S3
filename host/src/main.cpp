@@ -78,29 +78,19 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[BitStreamHost] Starting streaming loop...\n";
 
-    auto start_time = std::chrono::high_resolution_clock::now();
-    int frame_count = 0;
+    auto stats_start = std::chrono::high_resolution_clock::now();
 
     while (true) {
         auto frame_start = std::chrono::high_resolution_clock::now();
 
         host.step();
-        frame_count++;
-
-        auto now = std::chrono::high_resolution_clock::now();
-        double elapsed_sec = std::chrono::duration<double>(now - start_time).count();
 
         // Print streaming stats once per second
+        auto now = std::chrono::high_resolution_clock::now();
+        double elapsed_sec = std::chrono::duration<double>(now - stats_start).count();
         if (elapsed_sec >= 1.0) {
-            double actual_fps = frame_count / elapsed_sec;
-            double mbps = (static_cast<double>(host.get_last_frame_bytes() * 8) * actual_fps) / 1'000'000.0;
-
-            std::cout << "[Host Stats] Actual FPS: " << actual_fps 
-                      << " | Frame Size: " << host.get_last_frame_bytes() << " bytes"
-                      << " | Bitrate: " << mbps << " Mbps\n";
-
-            frame_count = 0;
-            start_time = std::chrono::high_resolution_clock::now();
+            std::cout << host.take_stats().format(elapsed_sec) << std::endl; // flushed so redirected logs stay live
+            stats_start = now;
         }
 
         // 3. High-Precision Frame Pacing Engine (Sleep + Spin-Wait)

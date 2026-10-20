@@ -11,15 +11,8 @@ set(BUILD_EXECUTABLES OFF CACHE BOOL "" FORCE)
 
 set(LIBS_DIR "D:/Working/C++/Libraries")
 
-add_compile_definitions(WIN32_LEAN_AND_MEAN)
-add_compile_definitions(ASIO_STANDALONE)
-
-if(WIN32)
-    add_compile_definitions(_WIN32_WINNT=0x0A00)
-endif()
-
 # 1. Add the submodule CMake target
-add_subdirectory(external/dxgi-capture)
+add_subdirectory(external/Vkit)
 # 2. Add your executable
 add_executable(BitStreamer-S3-Host 
     src/main.cpp
@@ -28,7 +21,16 @@ add_executable(BitStreamer-S3-Host
     src/network.cpp
 )
 
-target_compile_definitions(BitStreamer-S3-Host PRIVATE BITSTREAM_BUILD_HOST)
+target_compile_definitions(BitStreamer-S3-Host PRIVATE
+    BITSTREAM_BUILD_HOST
+    # Host-only: as directory-wide definitions these leak into Vkit (libvpl breaks under WIN32_LEAN_AND_MEAN)
+    WIN32_LEAN_AND_MEAN
+    ASIO_STANDALONE
+    $<$<BOOL:${WIN32}>:_WIN32_WINNT=0x0A00>
+    # Must match how Vkit builds canvas: these macros change the Canvas class layout
+    CANVAS_VRAM_RESIDENCE
+    CANVAS_MOUSE_DISPLAY
+)
 
 target_include_directories(BitStreamer-S3-Host PRIVATE 
     ${LIBS_DIR}/stb
@@ -52,6 +54,8 @@ else()
 endif()
 
 target_link_libraries(BitStreamer-S3-Host PRIVATE
-    dxgi_capture
+    canvas
+    encoder
+    scaler
     "${TURBOJPEG_LIB}"
 )
