@@ -3,6 +3,7 @@
 #include <chrono>
 #include <iostream>
 #include <string>
+#include <format>
 #include <vector>
 
 #include <windows.h>
@@ -14,21 +15,31 @@
 void print_usage(const char* prog_name) {
     std::cout << "Usage: " << prog_name << " [options]\n"
               << "Options:\n"
-              << "  -i, --ip <string>      Target IP address (default: 127.0.0.1)\n"
-              << "  -w, --width <int>      Target width (default: 800)\n"
-              << "  -h, --height <int>     Target height (default: 480)\n"
-              << "  -q, --quality <int>    JPEG quality 1-100 (default: 70)\n"
-              << "  -f, --fps <int>        Target FPS cap (default: 60)\n"
-              << "  --help                 Show this help message\n";
+              << "  -i, --ip <string>              Target IP address (default: 127.0.0.1)\n"
+              << "  -w, --width <int>              Target width (default: 800)\n"
+              << "  -h, --height <int>             Target height (default: 480)\n"
+              << "  -max-q, --max-quality <int>    JPEG quality 1-100, the ceiling when rate control is on (default: 70)\n"
+              << "  -min-q, --min-quality <int>    Rate control quality floor, below it FPS drops instead (default: 30)\n"
+              << "  -b, --bitrate <Mbps>           Target bitrate incl. FEC parity, 0 = off / fixed quality (default: 13.5)\n"
+              << "  -f, --fps <int>                Target FPS cap (default: 60)\n"
+              << "  --no-pace                      Send each frame as one burst instead of pacing its packets\n"
+              << "  --no-fec                       Don't send XOR parity packets (saves ~12% bandwidth, loses loss recovery)\n"
+              << "  --help                         Show this help message\n";
 }
 
 int main(int argc, char* argv[]) {
+    std::cout << std::unitbuf; // flush every write, so logs stay live when redirected to a file/pipe
+
     // 1. Default CLI Configuration Parameters
     std::string ip = "127.0.0.1";
     int width = 800;
     int height = 480;
     int quality = 70; // Recommended Q70 for stable ~13 Mbps Wi-Fi stream
     int target_fps = 60;
+    bool pace = true;
+    bool fec = true;
+    double bitrate_mbps = 13.5; // ~12 Mbps of video + ~12% FEC parity, leaves the ESP32-S3 time to decode
+    int min_quality = 30;
 
     // 2. Simple Command-Line Argument Parser
     for (int i = 1; i < argc; ++i) {
@@ -39,10 +50,18 @@ int main(int argc, char* argv[]) {
             width = std::stoi(argv[++i]);
         } else if ((arg == "-h" || arg == "--height") && i + 1 < argc) {
             height = std::stoi(argv[++i]);
-        } else if ((arg == "-q" || arg == "--quality") && i + 1 < argc) {
+        } else if ((arg == "-max-q" || arg == "--max-quality") && i + 1 < argc) {
             quality = std::stoi(argv[++i]);
+        } else if ((arg == "-min-q" || arg == "--min-quality") && i + 1 < argc) {
+            min_quality = std::stoi(argv[++i]);
         } else if ((arg == "-f" || arg == "--fps") && i + 1 < argc) {
             target_fps = std::stoi(argv[++i]);
+        } else if ((arg == "-b" || arg == "--bitrate") && i + 1 < argc) {
+            bitrate_mbps = std::stod(argv[++i]);
+        } else if (arg == "--no-pace") {
+            pace = false;
+        } else if (arg == "--no-fec") {
+            fec = false;
         } else if (arg == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -54,7 +73,10 @@ int main(int argc, char* argv[]) {
               << " - Target IP Address : " << ip << "\n"
               << " - Resolution        : " << width << "x" << height << "\n"
               << " - Target FPS        : " << target_fps << "\n"
-              << " - JPEG Quality      : " << quality << "\n"
+              << " - JPEG Quality      : " << (bitrate_mbps > 0 ? std::to_string(min_quality) + "-" : "") << quality << "\n"
+              << " - Target Bitrate    : " << (bitrate_mbps > 0 ? std::format("{:g} Mbps", bitrate_mbps) : "off (fixed quality)") << "\n"
+              << " - Packet Pacing     : " << (pace ? "on (half frame interval)" : "off (burst)") << "\n"
+              << " - FEC Parity        : " << (fec ? std::format("on (1 per {} chunks)", FEC_GROUP_SIZE) : "off") << "\n"
               << "========================================\n";
 
     // Request 1ms scheduler granularity from Windows OS
@@ -75,6 +97,12 @@ int main(int argc, char* argv[]) {
         quality,
         HOST_INPUT_PORT
     );
+
+    host.set_rate_control(bitrate_mbps, target_fps, static_cast<uint8_t>(min_quality));
+    host.set_fec(fec);
+
+    // Spread each frame's packets over half the frame interval; the other half is left for capture + encode
+    host.set_pacing_window(pace ? frame_duration / 2 : std::chrono::microseconds(0));
 
     std::cout << "[BitStreamHost] Starting streaming loop...\n";
 

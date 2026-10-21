@@ -28,7 +28,33 @@ struct PacketHeader {
 #pragma pack(pop) // reset the compiler to allow padding following this line
 
 enum MsgType : uint8_t {
-    MSG_VIDEO = 0x01,
-    MSG_AUDIO = 0x02,
-    MSG_INPUT = 0x03
+    MSG_VIDEO     = 0x01,
+    MSG_AUDIO     = 0x02,
+    MSG_INPUT     = 0x03,
+    MSG_VIDEO_FEC = 0x04  // XOR parity for a group of video chunks, see below
 };
+
+/*
+Video FEC (forward error correction) with XOR parity
+=====================================================
+A frame's chunks are split into groups of FEC_GROUP_SIZE. After each group, the host sends one extra
+MSG_VIDEO_FEC packet whose payload is the XOR of every chunk in that group. If exactly one chunk of a
+group is lost, the receiver rebuilds it by XOR-ing the parity with the chunks that did arrive:
+
+    P  = C0 ^ C1 ^ ... ^ C7          (host)
+    C3 = P ^ C0 ^ C1 ^ C2 ^ C4 ^ ... (receiver, if C3 was the lost one)
+
+Two or more losses in the same group can't be repaired; the frame is dropped as before.
+
+MSG_VIDEO_FEC header fields:
+    sequence_id  = the frame it belongs to (same as its video chunks)
+    chunk_index  = the group number g, covering video chunks [g * FEC_GROUP_SIZE, (g + 1) * FEC_GROUP_SIZE)
+    total_chunks = the frame's number of VIDEO chunks (parity packets not counted)
+    payload_len  = 2 + length of the longest chunk in the group
+
+Payload:
+    [0..1]  XOR of the payload_len of every chunk in the group (uint16, little-endian), which gives
+            back the lost chunk's real length (only the frame's last chunk is ever shorter)
+    [2..]   XOR of the chunk payloads, shorter chunks treated as zero-padded to the longest
+*/
+constexpr uint8_t FEC_GROUP_SIZE = 8; // 1 parity per 8 chunks = ~12% overhead

@@ -38,13 +38,17 @@ public:
         uint16_t host_listen_port = 8090
     );
 
-    // Ultra-lean, zero-allocation UDP send
-    inline void send(size_t device_idx, size_t port_idx, std::span<const uint8_t> payload) {
-        udp_socket.async_send_to(
+    // Zero-allocation synchronous UDP send: the payload is copied into the kernel before this returns,
+    // so the caller may reuse its buffer immediately. Returns false if the OS rejected the datagram.
+    inline bool send(size_t device_idx, size_t port_idx, std::span<const uint8_t> payload) {
+        std::error_code ec;
+        udp_socket.send_to(
             asio::buffer(payload.data(), payload.size()),
             udp_endpoints[device_idx][port_idx],
-            [](std::error_code, size_t) {}
+            0,
+            ec
         );
+        return !ec;
     }
 
     // Non-blocking poll receive: Returns read byte count (0 if no packet waiting)
