@@ -184,7 +184,7 @@ All numbers below come from **one PC (Intel iGPU, 1366x768 single monitor) strea
 | Q50 | ~52 |
 | Q30 | ~39 |
 
-For busy content, lowering quality saves less than you'd expect, so on gameplay **FPS ends up being the main lever** at a fixed bitrate.
+For busy content, lowering quality saves less than you'd expect: dropping from Q70 to Q30 only shrinks frames by ~45%. See the gameplay sweep below for real content.
 
 ### Forward error correction (15 Mbps link, 1% random packet loss, 30 FPS cap)
 
@@ -195,8 +195,62 @@ For busy content, lowering quality saves less than you'd expect, so on gameplay 
 
 Without FEC, one lost packet anywhere in a ~40-chunk frame throws away the whole frame. With parity, a frame is only lost if two chunks go missing in the same group of 8.
 
-### Real content check: YouTube gameplay through netsim (12 Mbps, 1% loss, before FEC)
-Rate control held ~12 Mbps at Q32-35 and ~45 KB/frame at 30 FPS, with ~30% of frames lost to random loss. This is the case FEC was built for.
+### Gameplay video: JPEG quality vs. bitrate at 30 FPS
+Measured 2026-10-30. Gameplay videos played fullscreen on YouTube, with the host capturing the desktop as it would capture a game. This measures **how much picture quality a given bitrate buys** on gameplay-like content. It is not a test of streaming a running game, which also loads the GPU with rendering.
+
+**Setup**
+- Content: 1366x768 desktop, scaled to 800x480, encoded on the Intel iGPU (oneVPL).
+- Host flags: `-f 30 -max-q 95 -min-q 30 -b <target>`. The Q95 ceiling means the bitrate, not the default Q70 ceiling, decides quality.
+- Link: `netsim.py --rate 25 --queue 64 --loss 1`, a 25 Mbps link with a 64 KB buffer and 1% random loss, so FEC is exercised but the link itself never limits.
+- Timing: each run is 20 s, measured after a 6 s settle, with a fresh host and receiver per run.
+- Consistency: each run is re-seeked to the same point in the video, so every bitrate sees the same footage.
+- Validity: each run was checked to be fullscreen and in motion. 99-100% of capture steps saw a new frame, and all 16 runs passed.
+
+Clips:
+- Tekken 8 [dNXX6uEE-Io](https://youtu.be/dNXX6uEE-Io?t=60) from 1:00
+- CoD Black Ops 6 [J0QzgzuBfDg](https://youtu.be/J0QzgzuBfDg?t=60) from 1:00
+- Dark Souls 3 [SyFNPZN82kg](https://youtu.be/SyFNPZN82kg?t=30) from 0:30
+- Elden Ring [BfuoqS6WBAE](https://youtu.be/BfuoqS6WBAE?t=60) from 1:00
+
+**JPEG quality reached: average (min-max over the run), and average frame size**
+
+| Game | 13.5 Mbps | 16 Mbps | 18 Mbps | 20 Mbps |
+|---|---|---|---|---|
+| Tekken 8 | Q38 (33-52), 50 KB | Q49 (45-56), 60 KB | Q59 (56-66), 68 KB | Q66 (63-72), 75 KB |
+| CoD Black Ops 6 | Q64 (37-81), 50 KB | Q73 (50-86), 59 KB | Q78 (59-89), 68 KB | Q82 (65-91), 75 KB |
+| Dark Souls 3 | Q83 (67-95), 46 KB | Q87 (76-95), 54 KB | Q90 (80-95), 61 KB | Q91 (83-95), 67 KB |
+| Elden Ring | Q68 (60-74), 51 KB | Q76 (70-81), 60 KB | Q80 (76-85), 68 KB | Q83 (80-88), 75 KB |
+
+**Bitrate actually sent (incl. FEC) and frames arriving whole at the receiver: average fps (slowest-fastest second, standard deviation)**
+
+| Game | 13.5 Mbps | 16 Mbps | 18 Mbps | 20 Mbps |
+|---|---|---|---|---|
+| Tekken 8 | 12.0 Mbps, 28.5 fps (24.7-30, σ 1.4) | 14.7 Mbps, 29.1 fps (27-30, σ 1.0) | 16.4 Mbps, 29.0 fps (23.8-30, σ 1.5) | 18.1 Mbps, 28.3 fps (24-30, σ 1.5) |
+| CoD Black Ops 6 | 12.2 Mbps, 29.2 fps (27.9-30, σ 0.8) | 14.5 Mbps, 29.4 fps (28-30, σ 0.6) | 16.5 Mbps, 29.1 fps (26-30.8, σ 1.0) | 18.4 Mbps, 29.3 fps (27.8-30, σ 0.7) |
+| Dark Souls 3 | 10.3 Mbps, 27.1 fps (13-30, σ 4.2) | 13.1 Mbps, 29.0 fps (26.9-30, σ 0.9) | 14.8 Mbps, 29.1 fps (27-30, σ 0.9) | 16.2 Mbps, 28.9 fps (26.9-30.9, σ 1.0) |
+| Elden Ring | 12.3 Mbps, 29.5 fps (27-30, σ 0.7) | 14.6 Mbps, 29.4 fps (26.8-30, σ 0.8) | 16.6 Mbps, 29.2 fps (27.6-30, σ 0.6) | 18.4 Mbps, 29.3 fps (27.9-30, σ 0.7) |
+
+Most runs stay within ±1 fps of the average (σ 0.6-1.5); per-second counts can read slightly above 30. Dips come from the host loop or packet loss, never the receiver. Dark Souls 3 at 13.5 Mbps fell to 13 fps and 19 fps for one second each. The causes were a 130 ms encode and a 110 ms send stall, possibly the browser's video decode competing for the iGPU (unconfirmed). Tekken's slowest seconds (24-26 fps) mix 2-4 frames lost to packet loss with seconds where the host sent only ~28 fps.
+
+**Across all 16 runs**
+
+| Measure | Range |
+|---|---|
+| Frames held back by rate control | ~0 |
+| Packets dropped by netsim | 0.9-1.1% (the configured 1% loss; no buffer overflow) |
+| Chunks repaired by FEC | 9-17 /s |
+| Frames still lost | 0.25-1.05 /s (0.9-3.6% of frames) |
+| Capture + scale | 1.5-2.8 ms avg |
+| GPU JPEG encode | 3.3-5.3 ms avg |
+| Send | ~17 ms (by design: pacing spreads a frame over half the 33 ms interval) |
+| Receiver (`ports.py`) | rendered every frame it received (at most 0.14 fps behind) |
+
+**What the numbers say**
+- **Content decides quality more than bitrate does.** At the same 13.5 Mbps, Tekken reached Q38 and Dark Souls 3 reached Q83. Tekken's busy arena, crowd and HUD are the hardest content to compress; the dark, foggy Dark Souls scene is the easiest.
+- **Every +2 Mbps adds ~8 KB per frame, but quality gains shrink as quality rises.** From 13.5 to 20 Mbps: Tekken +28 Q, CoD +18, Elden Ring +15, Dark Souls 3 +8.
+- **Dark Souls 3 hits the Q95 ceiling.** It leaves budget unused at 18-20 Mbps, sending only 14.8 and 16.2 Mbps.
+- **At a 60 FPS cap it's a different story.** In an earlier fullscreen Tekken 8 run (60 cap, default `-b 13.5`), quality sat on the Q30 floor and only ~39 fps fit. On gameplay, 13.5 Mbps cannot carry 60 FPS.
+- **Moving the ceiling from the default Q70 to Q95 is free.** In easy scenes the quality simply goes up, and rate control still lowers it in hard ones. The cost: a still screen's 500 ms refresh frame at Q85-95 can be 130-200 KB, sent as a burst over ~17 ms. In one run with a paused video, that overflowed netsim's 64 KB buffer and dropped up to 44% of packets.
 
 ---
 
@@ -212,7 +266,7 @@ Rate control held ~12 Mbps at Q32-35 and ~45 KB/frame at 30 FPS, with ~30% of fr
 - **The ESP32-S3.** `tests/ports.py` on a PC stands in for it. It has far more CPU, memory and buffering than the ESP.
 
 **Assumed / estimated (not verified):**
-- **ESP32-S3 throughput of ~12-15 Mbps of sustained UDP video.** Derived from Espressif's quoted ~30 Mbps best-case UDP figure, minus real-world effects (20 MHz channels, CPU busy decoding). This is why the default target is 13.5 Mbps.
+- **ESP32-S3 throughput for sustained UDP video.** Espressif's published iperf UDP RX figure is ~87 Mbps, but that is a shielded-box lab number with the CPU otherwise idle. A real 2.4 GHz home network is commonly closer to ~20 Mbps. The default target of 13.5 Mbps leaves headroom for that and for the CPU time decoding needs. Unmeasured on this hardware.
 - **ESP32-S3 JPEG decode speed at 800x480.** Unmeasured. A rough guess is 15-30 FPS per core with Espressif's optimised decoder. Probably the real bottleneck, more than Wi-Fi.
 - **PSRAM bandwidth:** an RGB panel's refresh competes with decoding for PSRAM bandwidth. The impact is unknown.
 - **ESP-IDF networking defaults:** the lwIP UDP receive mailbox is believed to default to only ~6 packets. Needs checking in sdkconfig.
