@@ -1,0 +1,2 @@
+# Run esp_new_jpeg from internal IRAM instead of flash (see components/decode_bench/esp_new_jpeg_iram.lf)
+CONFIG_BENCH_DECODER_IN_IRAM=y

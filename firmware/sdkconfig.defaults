@@ -1,0 +1,20 @@
+# Project defaults, applied when `sdkconfig` is generated (first build / after deleting sdkconfig).
+# Only list options that differ from ESP-IDF's defaults. See DEVELOPMENT.md > "sdkconfig".
+
+CONFIG_IDF_TARGET="esp32s3"
+
+# Board: ESP32-S3 N16R8 = 16 MB quad flash + 8 MB octal PSRAM
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+# Performance
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Partition table: bigger app partition (embedded test frames), see partitions.csv
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

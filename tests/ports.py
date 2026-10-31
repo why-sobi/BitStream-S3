@@ -1,4 +1,5 @@
 import argparse
+import pathlib
 import socket
 import struct
 import threading
@@ -153,7 +154,16 @@ def main():
     parser = argparse.ArgumentParser(description="BitStream MJPEG receiver (stands in for the ESP32-S3)")
     parser.add_argument("--bind", default="0.0.0.0", help="address to listen on (default: all interfaces)")
     parser.add_argument("--port", type=int, default=8080, help="UDP port (default: 8080, use 8081 behind netsim.py)")
+    parser.add_argument("--save", metavar="DIR", help="also write received frames that decode cleanly to DIR as .jpg")
+    parser.add_argument("--save-every", type=float, default=0.0, metavar="SEC",
+                        help="with --save, keep at most one frame per SEC seconds (default: every frame)")
     args = parser.parse_args()
+
+    save_dir = pathlib.Path(args.save) if args.save else None
+    if save_dir:
+        save_dir.mkdir(parents=True, exist_ok=True)
+    frames_saved = 0
+    last_save_time = float("-inf")
 
     pygame.init()
     screen = pygame.display.set_mode((800, 480))
@@ -188,6 +198,12 @@ def main():
                 screen.blit(pygame.image.frombuffer(rgb, (w, h), "RGB"), (0, 0))
                 pygame.display.flip()
                 frames_rendered += 1
+
+                # Saved byte-for-byte as received, so the files are exactly what the host's encoder produced
+                if save_dir and time.perf_counter() - last_save_time >= args.save_every:
+                    frames_saved += 1
+                    (save_dir / f"frame_{frames_saved:05d}.jpg").write_bytes(jpeg)
+                    last_save_time = time.perf_counter()
             except ValueError:
                 decode_errors += 1  # corrupted payload
 

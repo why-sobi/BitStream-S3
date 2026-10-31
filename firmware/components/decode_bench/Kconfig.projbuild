@@ -1,0 +1,17 @@
+menu "BitStream decode benchmark"
+
+    config BENCH_QUICK
+        bool "Quick mode"
+        default n
+        help
+            Only time whole-frame decode and the 50/50 and 40/60 splits, with the JPEG input in PSRAM
+            (~2 minutes instead of ~12). Meant for comparing build configurations against each other.
+
+    config BENCH_DECODER_IN_IRAM
+        bool "Run esp_new_jpeg from IRAM"
+        default n
+        help
+            Places all of esp_new_jpeg's code in internal instruction RAM (~75 KB) instead of executing it
+            from flash through the instruction cache (16-32 KB, shared by both cores). See esp_new_jpeg_iram.lf.
+
+endmenu

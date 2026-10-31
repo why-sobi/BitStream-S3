@@ -1,0 +1,6 @@
+## Packages this component pulls from the Espressif Component Registry (components.espressif.com).
+## See DEVELOPMENT.md > "Adding packages".
+dependencies:
+  idf:
+    version: ">=6.0.0"
+  espressif/esp_new_jpeg: "^1.0.2" # software JPEG decoder (SIMD-optimised for the S3)

@@ -1,0 +1,11 @@
+# Linker fragment: where the linker puts esp_new_jpeg's code and constant data.
+# `noflash` = code (.text) in IRAM and read-only data (.rodata) in DRAM, both internal RAM,
+# so decoding never fetches instructions or tables from flash through the shared caches.
+# Only active when CONFIG_BENCH_DECODER_IN_IRAM=y (menuconfig > BitStream decode benchmark).
+[mapping:esp_new_jpeg_iram]
+archive: libesp_new_jpeg.a
+entries:
+    if BENCH_DECODER_IN_IRAM = y:
+        * (noflash)
+    else:
+        * (default)

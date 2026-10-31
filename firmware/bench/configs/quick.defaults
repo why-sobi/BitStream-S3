@@ -1,0 +1,2 @@
+# Benchmark quick mode: whole frame + 50/50 and 40/60 splits only (~2 min per run)
+CONFIG_BENCH_QUICK=y

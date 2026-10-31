@@ -1,0 +1,4 @@
+# Largest caches the S3 offers (defaults: I 16 KB, D 32 KB / 32 B lines). Taken from internal SRAM.
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y

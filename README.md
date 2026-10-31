@@ -2,8 +2,8 @@
 
 Stream a Windows PC's screen over Wi-Fi to an ESP32-S3 driving its own display: a cheap, DIY wireless screen.
 
-> **Status: revived, host side working, ESP32 firmware not started.**
-> Everything on the PC side runs end to end today. The ESP32-S3 is currently stood in for by a Python receiver, and bad networks are stood in for by a simulator. See [What's measured vs. assumed](#whats-measured-vs-assumed).
+> **Status: revived, host side working, ESP32 firmware started (decode benchmark on real hardware; receiver not written yet).**
+> Everything on the PC side runs end to end today. For streaming, the ESP32-S3 is still stood in for by a Python receiver, and bad networks by a simulator. JPEG decoding has been measured on a real ESP32-S3. See [What's measured vs. assumed](#whats-measured-vs-assumed).
 
 ---
 
@@ -25,7 +25,7 @@ It's also a learning project: getting live video through a microcontroller with 
 ## History: why it was abandoned, and why it's back
 
 ### The first attempt (September 2026): raw pixels
-The original design sent **uncompressed RGB565 pixels** from the PC straight to the ESP32-S3, so the ESP would have nothing to decode. That ran into simple arithmetic: even a small 400x240 image at 30 FPS is ~46 Mbps of raw pixels, while the ESP32-S3's 2.4 GHz Wi-Fi realistically carries a fraction of that. Dirty-rectangle and block-quantisation schemes were explored to shrink the data (the `shared/` block-quant headers and `docs/` plans are from that phase), but the complexity grew faster than the savings. The project was marked **abandoned**.
+The original design sent **uncompressed RGB565 pixels** from the PC straight to the ESP32-S3, so the ESP would have nothing to decode. That ran into simple arithmetic: even a small 400x240 image at 30 FPS is ~46 Mbps of raw pixels, while the ESP32-S3's 2.4 GHz Wi-Fi realistically carries a fraction of that. Dirty-rectangle and block-quantisation schemes were explored to shrink the data (that code and its plans were removed in the 2026-10-31 cleanup; they're in git history), but the complexity grew faster than the savings. The project was marked **abandoned**.
 
 ### The revival (October 2026): compress on the PC, decode on the ESP
 The key change was **compressing every frame as a JPEG (MJPEG)**. JPEG cuts the data 10-20x, and the ESP32-S3 can decode JPEG in software (it has SIMD instructions that Espressif's decoder uses). The PC has far more power to spare, so it does the heavy lifting: capture, scaling and JPEG encoding all run on the **GPU**, through hardware encoders (Intel Quick Sync via oneVPL, or NVIDIA nvJPEG).
@@ -69,11 +69,12 @@ Every packet starts with an 8-byte header: `magic (0xB3) | msg_type | sequence_i
 | `host/src/network.cpp`, `include/network.hpp` | Minimal UDP engine on Asio |
 | `host/external/Vkit/` | Git submodule ([why-sobi/Vkit](https://github.com/why-sobi/Vkit)): GPU capture (`canvas`), scaling (`scaler`) and JPEG encoding (`encoder`) |
 | `shared/include/protocol.hpp` | Packet header, message types, ports, FEC format: shared by host and firmware |
-| `shared/include/*` (others) | Earlier experiments: pixel formats, block quantisation, a CPU JPEG wrapper (libjpeg-turbo) |
 | `tests/ports.py` | Python receiver that stands in for the ESP32-S3: reassembly, FEC repair, decode, display, stats |
 | `tests/netsim.py` | Bad-network simulator (UDP relay): bandwidth limit, router buffer, random loss, delay |
-| `firmware/` | ESP32-S3 firmware (**empty, not started**) |
-| `docs/` | Planning notes from the first (raw-pixel) phase and display research |
+| `firmware/` | ESP32-S3 firmware (ESP-IDF, C++). Today: the JPEG decode benchmark (`components/decode_bench`). How to build, flash and extend it: [`firmware/DEVELOPMENT.md`](firmware/DEVELOPMENT.md) |
+| `docs/restart_markers.md` | Proposal (not applied): JPEG restart markers so the ESP can split one frame across both cores |
+| `docs/esp32s3_decode_tuning.md` | How two-core decoding got past 30 fps: cache contention, decoder in IRAM, cache sizes |
+| `docs/screen.md` | Display research: 5"+ 800x480 panel options and their interfaces |
 
 ---
 
@@ -88,8 +89,6 @@ Every packet starts with an 8-byte header: `magic (0xB3) | msg_type | sequence_i
 | [Intel oneVPL](https://github.com/intel/libvpl) (`libvpl`) | Hardware JPEG encoding on Intel GPUs (default backend when no CUDA toolkit is found) |
 | NVIDIA nvJPEG + CUDA | Alternative hardware JPEG backend, picked automatically when the CUDA toolkit is installed |
 | [Asio](https://think-async.com/Asio/) (standalone) | UDP sockets |
-| [libjpeg-turbo](https://libjpeg-turbo.org/) (TurboJPEG, static) | CPU JPEG path from earlier iterations (`shared/include/jpeg.hpp`), still linked |
-| [stb](https://github.com/nothings/stb) (`stb_image_resize2`, `stb_image_write`) | CPU resize / image dumps from earlier iterations |
 | WinMM (`timeBeginPeriod`), Winsock2 | 1 ms timer resolution for frame pacing; sockets |
 
 **Test tools (Python, `tests/requirements.txt`)**
@@ -100,11 +99,19 @@ Every packet starts with an 8-byte header: `magic (0xB3) | msg_type | sequence_i
 | simplejpeg | Fast JPEG decode (libjpeg-turbo), ~2x faster than Pillow's decode path here |
 | numpy, Pillow | Image buffers / utilities |
 
+**Firmware (ESP32-S3, C++)**
+
+| Library / API | Used for |
+|---|---|
+| [ESP-IDF](https://github.com/espressif/esp-idf) v6.0.1 | Espressif's framework: FreeRTOS, drivers, PSRAM, flash partitions, Wi-Fi later |
+| [`esp_new_jpeg`](https://components.espressif.com/components/espressif/esp_new_jpeg) 1.0.2 (component registry) | Software JPEG decoder, SIMD-optimised for the S3 (precompiled) |
+| libjpeg-turbo's `jpegtran` (PC only) | Adds restart markers to the benchmark's test frames, losslessly, before flashing (`firmware/tools/pack_frames.py`) |
+
 ---
 
 ## Building and running
 
-**Requirements:** Windows 10/11, Visual Studio 2022+ (MSVC, C++23), CMake 3.20+, Ninja, and an Intel GPU (oneVPL) or an NVIDIA GPU with the CUDA toolkit. Asio, libjpeg-turbo and stb are currently expected under the hard-coded `LIBS_DIR` (`D:/Working/C++/Libraries`) in `host/CMakeLists.txt`; adjust it for your machine.
+**Requirements:** Windows 10/11, Visual Studio 2022+ (MSVC, C++23), CMake 3.20+, Ninja, and an Intel GPU (oneVPL) or an NVIDIA GPU with the CUDA toolkit. Asio (standalone) is expected under the hard-coded `LIBS_DIR` (`D:/Working/C++/Libraries`) in `host/CMakeLists.txt`; adjust it for your machine. Build from a Visual Studio developer shell (or run `vcvars64.bat` first) so MSVC finds its headers.
 
 ```sh
 git clone --recursive https://github.com/why-sobi/BitStream-S3
@@ -126,6 +133,10 @@ python tests/ports.py --port 8081
 build/host/BitStreamer-S3-Host.exe -f 30
 ```
 
+**Saving received frames** (e.g. as test input for the ESP decode benchmark): `python tests/ports.py --save DIR [--save-every SEC]` writes every cleanly decoded frame to `DIR` byte-for-byte.
+
+**Firmware:** ESP-IDF project in `firmware/`. Setup, build, flash and the decode benchmark are covered step by step in [`firmware/DEVELOPMENT.md`](firmware/DEVELOPMENT.md).
+
 **Host options**
 
 | Option | Default | Meaning |
@@ -145,7 +156,7 @@ The host prints one line per second: FPS, Mbps, KB/frame, quality range, new vs.
 
 ## Benchmarks
 
-All numbers below come from **one PC (Intel iGPU, 1366x768 single monitor) streaming to itself over loopback**. "Link" conditions are simulated with `netsim.py`. Unless noted, the content is a synthetic 60 FPS animation of moving coloured shapes: busy, hard-edged content, a near-worst case for JPEG.
+Unless a section says otherwise, numbers come from **one PC (Intel iGPU, 1366x768 single monitor) streaming to itself over loopback**. "Link" conditions are simulated with `netsim.py`. The last section, [ESP32-S3 JPEG decode](#esp32-s3-jpeg-decode-real-hardware), is measured on the real board. Unless noted, the content is a synthetic 60 FPS animation of moving coloured shapes: busy, hard-edged content, a near-worst case for JPEG.
 
 ### Host pipeline cost (per frame, 800x480)
 
@@ -252,6 +263,68 @@ Most runs stay within ±1 fps of the average (σ 0.6-1.5); per-second counts can
 - **At a 60 FPS cap it's a different story.** In an earlier fullscreen Tekken 8 run (60 cap, default `-b 13.5`), quality sat on the Q30 floor and only ~39 fps fit. On gameplay, 13.5 Mbps cannot carry 60 FPS.
 - **Moving the ceiling from the default Q70 to Q95 is free.** In easy scenes the quality simply goes up, and rate control still lowers it in hard ones. The cost: a still screen's 500 ms refresh frame at Q85-95 can be 130-200 KB, sent as a burst over ~17 ms. In one run with a paused video, that overflowed netsim's 64 KB buffer and dropped up to 44% of packets.
 
+### ESP32-S3 JPEG decode (real hardware)
+Measured 2026-10-31 with `firmware/components/decode_bench` ([how to run it](firmware/DEVELOPMENT.md#9-jpeg-decode-benchmark-componentsdecode_bench)). This is the receiver's real bottleneck: how fast the S3 can turn the host's JPEGs into pixels.
+
+**Setup**
+- Board: ESP32-S3 N16R8 (chip rev v0.2), both cores at 240 MHz, 8 MB octal PSRAM at 80 MHz. ESP-IDF 6.0.1, `-O2`.
+- Decoder: [`esp_new_jpeg`](https://components.espressif.com/components/espressif/esp_new_jpeg) 1.0.2, 800x480 to RGB565 (what the panel takes). Timing covers header parse + decode, the median of 3 runs.
+- Frames: 48 real host frames, captured byte-for-byte off the wire (`tests/ports.py --save`) with the host at fixed quality. 4 gameplay clips (same as above) x Q60 / Q75 / Q90 x 4 frames, 13-134 KB.
+- Output to a framebuffer in PSRAM (768 KB can't fit in internal RAM). Wi-Fi off: this is the clean baseline, before any network load.
+- Two cores: each frame (with [restart markers](docs/restart_markers.md) added losslessly) is cut at every 16-px block row into two standalone JPEGs. Core 0 decodes the top, core 1 the bottom, started together (median 3 µs apart).
+
+**Decode speed** (averages per quality)
+
+| Quality | Avg frame | 1 core | 2 cores, 50/50 split | Speed-up |
+|---|---|---|---|---|
+| Q60 | 42 KB | 59.0 ms, **17.0 fps** | 37.6 ms, **26.6 fps** | 1.57x |
+| Q75 | 55 KB | 64.4 ms, **15.5 fps** | 41.2 ms, **24.3 fps** | 1.57x |
+| Q90 | 90 KB | 79.1 ms, **12.6 fps** | 51.0 ms, **19.6 fps** | 1.55x |
+
+Single core matches Espressif's published figure (16.9 fps at 800x480 4:2:0 Q60). Core 0 and core 1 are equally fast.
+
+**Where to split** (2 cores, average time in ms per split, top/bottom rows)
+
+| Quality | 160/320 | 192/288 (40/60) | 224/256 | **240/240** | 256/224 | 288/192 | 320/160 |
+|---|---|---|---|---|---|---|---|
+| Q60 | 43.7 | 40.5 | 37.8 | **37.6** | 38.5 | 41.3 | 44.3 |
+| Q75 | 47.7 | 44.3 | 41.4 | **41.2** | 42.1 | 45.1 | 48.4 |
+| Q90 | 58.9 | 54.6 | 51.2 | **51.0** | 52.1 | 55.8 | 59.6 |
+
+With Wi-Fi off, the best split is 50/50 by rows, a flat optimum: 40/60 costs ~3 ms. Individual frames' best split moves with content (sky vs. ground), but averaged out, equal rows win. Whether a split favouring core 1 pays off once core 0 also runs Wi-Fi is the next thing to measure.
+
+**Decode time vs. frame size** (least-squares fit over all 48 frames, max error ~3 ms)
+
+| | Fixed cost | Per KB of JPEG | Smallest frame measured (13 KB) |
+|---|---|---|---|
+| 1 core | 40.4 ms | 0.44 ms | 44.4 ms (22.5 fps) |
+| 2 cores, 50/50 | 24.8 ms | 0.30 ms | 28.7 ms (34.9 fps) |
+
+Most of the time is a fixed per-pixel cost (IDCT, colour conversion, writing 768 KB of RGB565), not the compressed data. **Lowering quality helps, but only so much:** on two cores, 30 fps needs frames of **~29 KB or less**, and even a 0 KB frame would cap at ~40 fps. The easy Dark Souls frames (13-24 KB) reached 32-35 fps; busy Tekken frames at Q60 (~63 KB) only ~23 fps.
+
+**Other findings**
+
+| Question | Result |
+|---|---|
+| Do restart markers slow decoding? | No: +0.03-0.07% decode time, +0.14% bytes |
+| Do two slices decode to the same image as the whole frame? | Yes: all 1,392 splits byte-identical (no seam, unlike Pillow's decoder, which differs in the 2 rows at the cut) |
+| Why 1.57x and not 2x? | Each core decodes ~22% slower while the other one is decoding: they share the S3's external-memory cache and PSRAM |
+| Is it the JPEG input living in PSRAM? | No: input in internal RAM instead changed times by under 1%. The remaining suspect is the 768 KB of output written to PSRAM, not yet tested |
+| Thermal throttling? | No: the chip went from 27.8 to 36.8 °C over ~12 minutes of two-core load, with identical timings across runs. The S3 has no thermal throttling; its clock only changes with power management (`CONFIG_PM_ENABLE`), which is off |
+
+**Tuning: past 30 fps.** The ~22% cross-core slowdown turned out to be mostly the two cores fighting over the shared caches: the decoder's ~75 KB of C code was running from flash through a 16 KB instruction cache. Two changes fixed most of it ([full write-up](docs/esp32s3_decode_tuning.md)):
+
+| 2 cores, 50/50 | Out of the box | + decoder code in IRAM | + max caches (I 32 KB, D 64 KB / 64 B lines) |
+|---|---|---|---|
+| Q60 | 37.6 ms, 26.6 fps | 35.2 ms, 28.4 fps | **32.6 ms, 30.7 fps** |
+| Q75 | 41.1 ms, 24.3 fps | 38.1 ms, 26.2 fps | **35.5 ms, 28.2 fps** |
+| Q90 | 50.9 ms, 19.6 fps | 45.7 ms, 21.9 fps | **43.1 ms, 23.2 fps** |
+| Speed-up over 1 core (Q60) | 1.57x | 1.67x | **1.76x** |
+| Cross-core slowdown (Q60) | 22% | 15% | **8%** |
+| Free internal RAM | 374 KB | 310 KB | 264 KB |
+
+**What it means:** with the tuning, **30 fps at 800x480 is reachable on the S3 for Q60-class frames (~42 KB on average), with Wi-Fi off**. Q75 lands at ~28 fps, Q90 at ~23 fps. Two things are still unknown: how much Wi-Fi reception on core 0 takes away, and whether the 110 KB of internal RAM the tuning costs leaves enough for Wi-Fi and lwIP. Rate control can cap frame size if needed. The ESP32-P4's hardware JPEG decoder remains the way to go well beyond this.
+
 ---
 
 ## What's measured vs. assumed
@@ -261,13 +334,17 @@ Most runs stay within ±1 fps of the average (σ 0.6-1.5); per-second counts can
 - Effects of duplicate skipping, pacing, rate control and FEC, through the simulator
 - Python receiver decode cost (Pillow ~9 ms vs. simplejpeg ~4 ms per frame, including handing the image to pygame)
 
+**Measured (on the ESP32-S3):**
+- JPEG decode speed at 800x480 on one and two cores, the best core split, the cost of restart markers, and decode time vs. frame size ([ESP32-S3 JPEG decode](#esp32-s3-jpeg-decode-real-hardware)). With Wi-Fi off.
+
 **Simulated (not real hardware):**
 - **The network.** `netsim.py` models a bandwidth limit, a tail-drop buffer, independent random loss and a fixed delay. Real Wi-Fi also has bursty loss, jitter, MAC-layer retries and occasional reordering, none of which are modelled.
-- **The ESP32-S3.** `tests/ports.py` on a PC stands in for it. It has far more CPU, memory and buffering than the ESP.
+- **The ESP32-S3 as a network receiver.** `tests/ports.py` on a PC stands in for it. It has far more CPU, memory and buffering than the ESP.
 
 **Assumed / estimated (not verified):**
 - **ESP32-S3 throughput for sustained UDP video.** Espressif's published iperf UDP RX figure is ~87 Mbps, but that is a shielded-box lab number with the CPU otherwise idle. A real 2.4 GHz home network is commonly closer to ~20 Mbps. The default target of 13.5 Mbps leaves headroom for that and for the CPU time decoding needs. Unmeasured on this hardware.
-- **ESP32-S3 JPEG decode speed at 800x480.** Unmeasured. A rough guess is 15-30 FPS per core with Espressif's optimised decoder. Probably the real bottleneck, more than Wi-Fi.
+- **Decode speed with Wi-Fi running.** Decode was measured with Wi-Fi off. Receiving ~13 Mbps will take CPU time from core 0 (Wi-Fi and lwIP tasks), so real numbers will be lower.
+- **Internal RAM budget.** The decode tuning (decoder in IRAM, bigger caches) leaves 264 KB of internal RAM free. Whether that's enough for Wi-Fi, lwIP and receive buffers is unchecked.
 - **PSRAM bandwidth:** an RGB panel's refresh competes with decoding for PSRAM bandwidth. The impact is unknown.
 - **ESP-IDF networking defaults:** the lwIP UDP receive mailbox is believed to default to only ~6 packets. Needs checking in sdkconfig.
 
@@ -279,17 +356,18 @@ Most runs stay within ±1 fps of the average (σ 0.6-1.5); per-second counts can
 
 ## What needs testing next
 
-1. **ESP32-S3 JPEG decode benchmark:** decode real saved host frames (desktop and gameplay) with `esp_new_jpeg` on one core and on both cores (top/bottom halves). This decides the realistic FPS target.
+1. **The last ~8% two-core slowdown:** decode into internal RAM in strips (block mode) and DMA them into the PSRAM framebuffer, to test whether the CPU's PSRAM writes cause it ([tuning notes](docs/esp32s3_decode_tuning.md)).
 2. **Real Wi-Fi throughput and loss to the ESP32-S3** at 20 MHz and 40 MHz, with power save off (`WIFI_PS_NONE`).
 3. **ESP firmware receiver:** reassembly plus the XOR repair from `protocol.hpp` (~20 lines of C), larger lwIP / Wi-Fi receive buffers (~1-2 frames), receive task pinned to its own core.
-4. **Real LAN tests PC → PC** with `ports.py`, to compare real Wi-Fi loss against the simulator.
-5. **Real games** instead of video and synthetic content.
+4. **Decode under network load:** re-run the core-split sweep while core 0 receives the stream, to find the split that balances Wi-Fi + decoding.
+5. **Real LAN tests PC → PC** with `ports.py`, to compare real Wi-Fi loss against the simulator.
+6. **Real games** instead of video and synthetic content.
 
 ---
 
 ## Roadmap
 
-- **ESP32-S3 firmware:** receive, repair, decode, display. Possibly split each frame into top/bottom halves so both cores decode in parallel (`ESP1_VID_PORT_CORE0/1` are reserved for this).
+- **ESP32-S3 firmware:** receive, repair, decode, display. Split each frame across both cores (measured: 1.57x faster than one core), most likely via restart markers from the host encoder ([proposal](docs/restart_markers.md)).
 - **Client capability handshake:** each device tells the host its limits (max FPS, bitrate, layout), so one host can serve different boards.
 - **ESP32-P4 as the "better" client:** hardware JPEG decoder and MIPI-DSI display, so 60 FPS becomes realistic. Its Wi-Fi (via an ESP32-C6 companion) is not much faster than the S3's, so the bitrate budget stays similar.
 - **Input and audio nodes:** controller input back to the host and an audio stream (ports already reserved in `protocol.hpp`).

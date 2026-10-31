@@ -16,7 +16,6 @@ add_subdirectory(external/Vkit)
 # 2. Add your executable
 add_executable(BitStreamer-S3-Host 
     src/main.cpp
-    src/impl.cpp
     src/host.cpp
     src/network.cpp
 )
@@ -33,10 +32,7 @@ target_compile_definitions(BitStreamer-S3-Host PRIVATE
 )
 
 target_include_directories(BitStreamer-S3-Host PRIVATE 
-    ${LIBS_DIR}/stb
     ${LIBS_DIR}/asio/include
-    ${LIBS_DIR}/libjpeg-turbo/src
-    ${LIBS_DIR}/libjpeg-turbo/build
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../
 )
@@ -47,15 +43,8 @@ if(WIN32)
     target_link_libraries(BitStreamer-S3-Host PRIVATE ws2_32 mswsock)
 endif()
 
-if(EXISTS "${LIBS_DIR}/libjpeg-turbo/build/Release/turbojpeg-static.lib")
-    set(TURBOJPEG_LIB "${LIBS_DIR}/libjpeg-turbo/build/Release/turbojpeg-static.lib")
-else()
-    set(TURBOJPEG_LIB "${LIBS_DIR}/libjpeg-turbo/build/turbojpeg-static.lib")
-endif()
-
 target_link_libraries(BitStreamer-S3-Host PRIVATE
     canvas
     encoder
     scaler
-    "${TURBOJPEG_LIB}"
 )
