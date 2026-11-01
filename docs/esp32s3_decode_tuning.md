@@ -1,9 +1,9 @@
 # Tuning esp_new_jpeg on the ESP32-S3: getting two cores to 30 fps
 
-**Status: experiments done, not yet adopted.** `firmware/sdkconfig.defaults` still has the out-of-the-box settings; the winning configuration is in `firmware/bench/configs/` as overlays (see "How to reproduce"). Measured 2026-10-31.
+**Status: experiments done, not yet adopted.** `firmware/sdkconfig.defaults` still has the out-of-the-box settings; the winning configuration is in `firmware/bench/configs/` as overlays (see "How to reproduce"). E0-E2 measured 2026-10-31, E3 2026-11-01.
 
 ## Starting point
-The decode benchmark (README > Benchmarks > ESP32-S3 JPEG decode) showed two cores splitting a frame 50/50 reach only **1.57x** one core: Q60 went from 58.9 ms to 37.6 ms (26.6 fps), short of the 33.3 ms that 30 fps needs. Each core decoded **~22% slower** while the other was decoding too. Moving the JPEG input from PSRAM to internal RAM changed nothing (< 1%), so the input wasn't the cause.
+The decode benchmark ([benchmarks_esp32s3.md](benchmarks_esp32s3.md)) showed two cores splitting a frame 50/50 reach only **1.57x** one core: Q60 went from 58.9 ms to 37.6 ms (26.6 fps), short of the 33.3 ms that 30 fps needs. Each core decoded **~22% slower** while the other was decoding too. Moving the JPEG input from PSRAM to internal RAM changed nothing (< 1%), so the input wasn't the cause.
 
 ## Hypothesis: the cores fight over the shared cache
 The S3's two cores share one instruction cache and one data cache, and both caches sit in front of **one external memory bus that flash and PSRAM share**. Measured from the build:
@@ -34,7 +34,8 @@ Same 48 frames, quick mode (whole frame + 50/50 and 40/60 splits, input in PSRAM
 | E0 | Baseline (ESP-IDF defaults) | - |
 | E1 | esp_new_jpeg code in IRAM | Linker fragment `components/decode_bench/esp_new_jpeg_iram.lf` (`noflash`). Verified in the link map: `jpeg_dec_process` moved from `0x4200xxxx` (flash) to `0x4037xxxx` (IRAM) |
 | E2 | E1 + I-cache 32 KB, D-cache 64 KB / 64 B lines | `sdkconfig` |
-| E3 | E2 + PSRAM 120 MHz | Not run, see below |
+| E3 | E2 + decode in 16-row strips into internal RAM, GDMA copies them to the PSRAM framebuffer | Code: block mode + `esp_async_memcpy` (section "E3" below) |
+| - | E2 + PSRAM 120 MHz | Not run, see below |
 
 **2 cores, 50/50 split, average over the 16 frames per quality**
 
@@ -58,18 +59,77 @@ Same 48 frames, quick mode (whole frame + 50/50 and 40/60 splits, input in PSRAM
 - **50/50 is still the best split** with Wi-Fi off; 40/60 is ~3 ms slower in every configuration.
 - **Cost: 110 KB of internal RAM**: 64 KB for the decoder in IRAM (E0 to E1) and 46 KB for the bigger caches (E1 to E2). Wi-Fi + lwIP will need a good part of the remaining 264 KB, so the RAM budget has to be checked once Wi-Fi is in.
 
-### E3: PSRAM at 120 MHz (not run)
+## E3: stop the CPUs writing to PSRAM (strips + DMA)
+After E2, each core still ran ~8% slower while the other decoded. The remaining suspect was the output: the decoder writes all 768 KB of RGB565 into the PSRAM framebuffer itself, so every frame's output passes through the shared D-cache (evicting the decoder's tables and input) and both cores' write-backs queue on the one external-memory bus.
+
+**The change.** `esp_new_jpeg`'s block mode returns one 16-row block row per call (25.6 KB at 800 px). Each core decodes into two strip buffers in internal RAM, alternating. Internal RAM isn't cached, so the decoder's output no longer touches the D-cache or the bus. GDMA (`esp_async_memcpy`) copies each finished strip into the framebuffer in the background while the core decodes the next one. Internal RAM is left behind the moment the copy is queued.
+
+Measured as four output modes on the same frames (E2 config, input in PSRAM, Wi-Fi off), so the cost of each part shows separately:
+
+| Output | Meaning |
+|---|---|
+| `psram` | E2 as is: the decoder writes into the PSRAM framebuffer |
+| `sram` | strips into internal RAM, never copied. Not a usable image: the ceiling, decoding with zero PSRAM writes |
+| `sram+cpu` | strips, then copied by the decoding core with `memcpy` |
+| `sram+dma` | strips, copied by GDMA while the core decodes on (E3) |
+
+**Averages over all 4 games, 16 frames per quality** (two complete runs; they agree to within 0.1 ms)
+
+| Quality | Avg frame | | E2 (`psram`) | `sram+cpu` | **E3 (`sram+dma`)** | `sram` (ceiling) |
+|---|---|---|---|---|---|---|
+| Q60 | 42 KB | 1 core | 57.0 ms, 17.6 fps | 62.8 ms | **49.8 ms, 20.1 fps** | 47.2 ms |
+| | | 2 cores 50/50 | 32.4 ms, 30.9 fps | 35.8 ms, 28.0 fps | **27.1 ms, 36.9 fps** | 25.5 ms, 39.2 fps |
+| Q75 | 55 KB | 1 core | 62.4 ms, 16.0 fps | 68.2 ms | **55.4 ms, 18.0 fps** | 52.8 ms |
+| | | 2 cores 50/50 | 35.4 ms, 28.3 fps | 38.4 ms, 26.0 fps | **30.3 ms, 33.0 fps** | 28.7 ms, 34.8 fps |
+| Q90 | 90 KB | 1 core | 76.9 ms, 13.0 fps | 82.7 ms | **70.4 ms, 14.2 fps** | 67.7 ms |
+| | | 2 cores 50/50 | 43.0 ms, 23.2 fps | 46.2 ms, 21.7 fps | **38.5 ms, 26.0 fps** | 36.9 ms, 27.1 fps |
+
+**Per game, 2 cores 50/50 with E3** (E2 in brackets)
+
+| Game | Q60 | Q75 | Q90 |
+|---|---|---|---|
+| Dark Souls 3 (20 / 24 / 45 KB) | **48.2 fps** (37.5) | **45.1 fps** (35.7) | **36.6 fps** (30.5) |
+| Elden Ring (37 / 50 / 86 KB) | **39.5 fps** (32.5) | **34.8 fps** (29.3) | 26.8 fps (23.9) |
+| CoD Black Ops 6 (50 / 64 / 101 KB) | **34.6 fps** (29.4) | **31.1 fps** (27.0) | 24.5 fps (22.1) |
+| Tekken 8 (63 / 80 / 127 KB) | **30.0 fps** (26.2) | 26.2 fps (23.5) | 20.6 fps (19.1) |
+
+Average frame sizes per quality in brackets after each game. Every `sram+cpu` and `sram+dma` decode, whole and split, was byte-identical to the reference whole-frame decode, in both runs.
+
+**What it shows**
+- **The PSRAM writes were costing every decode, not just two-core ones.** One core alone got 13% faster (Q60 57.0 to 49.8 ms). The E2 analysis put the remaining cost only on cross-core contention; it was bigger than that.
+- **DMA is what makes it work. A CPU copy is worse than no change** (Q60 35.8 vs. 32.4 ms): the core still stalls on PSRAM, and touches every byte twice.
+- **DMA is within 1.6 ms of the ceiling** (27.1 vs. 25.5 ms at Q60): writing the output now costs almost nothing, mostly the wait for the last strip's copy.
+- **Fixed cost per frame matters most for small frames.** Dark Souls 3 Q60 (20 KB) gained 29% (37.5 to 48.2 fps), Tekken 8 Q90 (127 KB) 8%: the output size is the same for every frame, the entropy decoding isn't.
+- **50/50 is still the best split;** 40/60 costs ~3 ms (Q60 29.9 ms) as before.
+- **Cost: 102 KB of internal RAM** (2 strips x 2 cores x 25.6 KB). Free internal RAM at start went from 260 KB to 158 KB (largest block 100 KB). One strip per core (51 KB) is the fallback if Wi-Fi needs the room, at the price of the core waiting on each copy.
+
+### How close to 2x
+Two cores can at best halve one core's time. Where the rest goes, Q60, all games (from the per-core times in the CSV):
+
+| | 1 core | Perfect 2x | 2 cores | Gap | Slices slower than half a frame | Waiting for the slower core | Speed-up | Of 2x |
+|---|---|---|---|---|---|---|---|---|
+| E2 (`psram`) | 57.0 ms | 28.5 ms | 32.4 ms | 3.9 ms | 2.4 ms | 1.5 ms | 1.76x | 88% |
+| **E3 (`sram+dma`)** | 49.8 ms | 24.9 ms | 27.1 ms | **2.2 ms** | **0.7 ms** | 1.4 ms | **1.84x** | **92%** |
+| `sram` (ceiling) | 47.2 ms | 23.6 ms | 25.5 ms | 1.9 ms | 0.5 ms | 1.5 ms | 1.85x | 92% |
+
+- "Slices slower" = the average of the two cores' times minus half the one-core time: the cross-core contention plus the work each slice repeats (header parse, decoder setup). E3 cut it from 2.4 to 0.7 ms: **the cores barely slow each other down any more.**
+- "Waiting for the slower core" = wall time minus that average. The top half takes ~1.2 ms longer than the bottom in these frames (HUDs, skies, detail differ by content), and the faster core idles until the slower one finishes. This is now most of what's left, and no memory tuning touches it.
+- The split can only move in 16-row steps, ~3% of the frame (~1.6 ms of work at Q60), about the size of the imbalance itself. That's why 50/50 stays best on average. A split picked per frame from the previous frame's per-core times could win back part of the ~1.4 ms, and it will matter more once Wi-Fi loads core 0.
+- Against the original one-core decode (57.0 ms), E3's 27.1 ms is **2.1x**.
+
+## PSRAM at 120 MHz (not run)
 120 MHz octal PSRAM is behind ESP-IDF's experimental switch: Espressif warns PSRAM access can crash at random if the chip's temperature drifts ~20 °C from where it booted. On the S3 it also forces flash to 120 MHz (ESP-IDF only ships timing tables for core 240 MHz / module 120 MHz), which needs the flash chip's High Performance Mode and a **new bootloader**. If the module's flash doesn't support HPM, the board won't boot until it's reflashed normally. Too risky for a setting that could never ship; skipped.
 
 ## Conclusions
-1. **30 fps at 800x480 is reachable on the S3 for Q60-class frames (~42 KB on average), with Wi-Fi off.** Not for Q75+ (28.2 fps) or heavy content.
-2. The out-of-the-box decoder setup leaves ~12% on the table for two-core decoding. Two cheap changes (code in IRAM, max caches) recover most of it.
-3. The remaining gap to a perfect 2x is ~8% per core, most likely the PSRAM output writes.
+1. **With E3, 30 fps at 800x480 holds through Q75 on average (33.0 fps), and Q60 reaches 36.9 fps, with Wi-Fi off.** The hardest content (Tekken 8, 63 KB at Q60) sits right at 30.0 fps; Q90 averages 26 fps.
+2. Out of the box, two cores reached 26.6 fps at Q60. Three changes got that to 36.9 fps (1.39x): decoder code in IRAM, the largest caches, and keeping the decoder's output out of PSRAM (strips + DMA). Each one cut traffic on the shared cache and external-memory bus.
+3. Two cores now reach 92% of a perfect 2x, and the two decodes barely interfere (0.7 ms). What's left is mostly the two halves taking unequal time, which is about content, not memory. **On the memory side there's little left to win: the no-copy ceiling is only 1.6 ms faster.**
+4. The headroom (Q60: 27.1 ms against a 33.3 ms budget) is what Wi-Fi reception on core 0 will eat into.
 
 ## Next steps
-- **Adopt E2** into `sdkconfig.defaults` (pending decision), and keep tracking free internal RAM.
-- **Decode into internal RAM strips, DMA to PSRAM:** removes the CPU's PSRAM writes (the likely remaining ~8%). Needs block-mode decoding (`block_enable`) per slice.
-- **Re-measure with Wi-Fi receiving on core 0.** The 30 fps above has zero network load; the split ratio and the RAM budget both get tested there.
+- **Adopt E2 + E3** in the real receiver: the sdkconfig overlays into `sdkconfig.defaults`, the strip/DMA output into the decode path. Keep tracking free internal RAM (158 KB left).
+- **Re-measure with Wi-Fi receiving on core 0.** All numbers above have zero network load; the split ratio and the RAM budget both get tested there.
+- ~~**Per-frame split**~~ done: an adaptive split from moving averages of per-core and per-row times recovers 85-88% of the best possible split under a simulated 25% load on core 0 ([results](benchmarks_esp32s3.md#adaptive-split)).
 
 ## How to reproduce
 Each experiment is `sdkconfig.defaults` + overlays from `firmware/bench/configs/`, built in its own directory so experiments don't overwrite each other or the main config:

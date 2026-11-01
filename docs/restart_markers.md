@@ -27,7 +27,8 @@ params.mfx.RestartInterval = 50;    // proposed: one marker per 16-px block row 
 
 Things to settle before making it permanent:
 - **Tie it to the output width** (`width / 16` for 4:2:0) instead of hard-coding 50, so other resolutions still get one marker per row.
-- **nvJPEG backend** (`encoder_nvidia.cpp`): check whether nvJPEG can emit restart markers at all. If it can't, the two backends would produce different streams and the firmware has to handle both (decode whole when there are no markers).
+- **nvJPEG backend** (`encoder_nvidia.cpp`): nvJPEG has `nvjpegEncoderParamsSetRestartInterval(params, interval_in_MCUs, stream)` (default 0 = none), but per NVIDIA's docs (nvJPEG 13.4) *"Restart interval is only supported when hardware encode engines are available, otherwise it is ignored."* Hardware JPEG encode engines are a feature of some (mostly data-centre) GPUs; on a typical GeForce, nvJPEG encodes on the CUDA cores, so the call most likely succeeds and silently emits no markers (unverified, no NVIDIA GPU here). So: call it with `width / 16`, then check the first encoded frame for a DRI marker (`FF DD`). If it's missing, the host refuses to stream to an ESP client with a clear error.
+- **No fallback on the ESP**: we control both encoders, so markers on every block row are part of the stream's contract. The receiver's slicer already validates this while indexing rows; a frame that fails is dropped and logged like a corrupt frame, not decoded through a second path.
 - **It's a submodule change**: it gets committed in Vkit, then the submodule pointer updated here.
 - **Firmware side**: the receiver splits a frame at the marker for the chosen row (e.g. 40/60) by building two standalone JPEGs: a header copy with the height patched, plus that slice's block rows, with markers renumbered so each slice starts at RST0. That's byte copying only, no decoding. The benchmark contains exactly this code.
 
@@ -47,7 +48,7 @@ libjpeg-turbo is only used in step 2, on the PC, before flashing. It isn't part 
 Instead of markers, the host could encode N separate JPEGs per frame (one per slice). Same effect on the ESP, but each slice costs a full header (~600 bytes) and needs its own encoder call. The split ratio is also fixed by the host, where with markers the receiver can choose it. Markers keep one JPEG per frame and leave the split to the client.
 
 ## Results
-Measured 2026-10-31 on an ESP32-S3 N16R8 (240 MHz, Wi-Fi off), 48 host frames at Q60/75/90. Full numbers: README > Benchmarks > ESP32-S3 JPEG decode.
+Measured 2026-10-31 on an ESP32-S3 N16R8 (240 MHz, Wi-Fi off), 48 host frames at Q60/75/90. Full numbers: [benchmarks_esp32s3.md](benchmarks_esp32s3.md).
 
 | Question | Answer |
 |---|---|
@@ -57,4 +58,4 @@ Measured 2026-10-31 on an ESP32-S3 N16R8 (240 MHz, Wi-Fi off), 48 host frames at
 | Two cores vs. one | 1.57x faster at 50/50 (Q60: 59.0 ms to 37.6 ms, 17.0 to 26.6 fps). Not 2x: each core runs ~22% slower while both decode (shared cache/PSRAM) |
 | Best split (Wi-Fi off) | 50/50 by rows; 40/60 is ~3 ms slower. Needs re-measuring with Wi-Fi on core 0 |
 
-**Verdict:** the mechanism works as intended and costs nothing measurable, so making it permanent in the encoder is low-risk. The open points above (backend parity with nvJPEG, tying the interval to the width) still apply. Two cores with out-of-the-box settings reach 26.6 fps at Q60. With the decoder's code in IRAM and the largest caches they reach **30.7 fps** (1.76x one core), see `docs/esp32s3_decode_tuning.md`. The split is necessary for 30 fps, and with that tuning it's enough for Q60-class frames.
+**Verdict:** the mechanism works as intended and costs nothing measurable, so making it permanent in the encoder is low-risk. The open points above (backend parity with nvJPEG, tying the interval to the width) still apply. Two cores with out-of-the-box settings reach 26.6 fps at Q60. With the decoder's code in IRAM and the largest caches they reach 30.7 fps (1.76x one core); decoding in strips with DMA to the framebuffer then takes them to **36.9 fps** (1.84x), see `docs/esp32s3_decode_tuning.md`. The split is necessary for 30 fps, and with that tuning it's enough through Q75 on average (33 fps).

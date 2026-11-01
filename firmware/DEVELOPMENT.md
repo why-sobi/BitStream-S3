@@ -307,15 +307,27 @@ The benchmark makes two passes over all frames: first with the JPEG input in PSR
 In each pass, for every test frame (decoding to RGB565, each measurement the median of 3 runs):
 1. **One core:** whole-frame decode on core 0 and on core 1, for the host's JPEG as-is (`plain`) and for the same frame with restart markers (`rst`). The difference is what restart markers cost the decoder.
 2. **Two cores:** the `rst` frame cut at every 16-px block row (16/464 ... 464/16) into two standalone JPEGs. Core 0 decodes the top slice, core 1 the bottom one, both started at the same moment. Records each core's time and the wall time (first start to last finish). Every split's output is compared byte-for-byte with the whole-frame decode.
+3. **Output modes:** for one core (`plain`, core 0) and for the 50/50 and 40/60 splits, each way of getting the pixels into the PSRAM framebuffer:
+
+   | Output | How |
+   |---|---|
+   | `psram` | The decoder writes straight into the framebuffer (what 1 and 2 use) |
+   | `sram` | Block mode: 16-row strips into internal RAM, never copied out. Not a usable image; the ceiling, decoding with no PSRAM writes |
+   | `sram+cpu` | Block mode, each strip copied to the framebuffer with `memcpy` by the decoding core |
+   | `sram+dma` | Block mode, two strips per core used in turns; GDMA copies one into the framebuffer while the core decodes the next |
+
+   The timed span includes waiting for the last DMA copy to land. `sram+cpu` and `sram+dma` outputs are compared byte-for-byte with the whole-frame decode too.
 
 How the code is organised:
 | File | Role |
 |---|---|
 | `frame_store.*` | Reads the packed frames from the `frames` partition |
 | `jpeg_slice.*` | Indexes block rows by their restart markers and cuts standalone slice JPEGs (byte copying only, no decoding) |
-| `decode_bench.cpp` | One decoder + one pinned FreeRTOS task per core; the timing loops; output |
+| `decode_bench.cpp` | Two decoders (whole-image and block mode) + one pinned FreeRTOS task + two strip buffers + one GDMA channel per core; the timing loops; output |
 
 Each core's task blocks on a task notification, decodes the job it's given, timestamps it with `esp_timer_get_time()` and sets its bit in an event group. The main task builds the slices (not timed), wakes both tasks back to back and waits for both bits.
+
+**Block mode + DMA, how it fits together.** A decoder opened with `block_enable = true` returns one block row (16 rows at 4:2:0, 800 x 16 x 2 = 25.6 KB) per `jpeg_dec_process` call; `jpeg_dec_get_process_count` says how many calls a frame takes. `io.outbuf` may point at a different buffer on each call, which is what makes ping-ponging two strips work. Each strip has a binary semaphore that is "given" while the strip is free: the core takes it before decoding into the strip, and `esp_async_memcpy`'s completion callback (an ISR) gives it back once GDMA has copied the strip to PSRAM. Constraints: strips must be DMA-capable internal RAM (`MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA`), and PSRAM destinations and sizes cache-line aligned (64 B with the E2 caches); 25,600-byte strips at row offsets of a 64-byte-aligned framebuffer meet that. The driver does the cache write-back/invalidate itself. The component needs `esp_driver_dma` in `PRIV_REQUIRES`.
 
 ### Test frames
 `bench/frames/<game>/q<Q>/frame_N.jpg` are frames from the real host, captured byte-for-byte off the wire at fixed quality. To capture new ones (the screen content is what gets captured, so put the content fullscreen first):
@@ -337,9 +349,10 @@ idf.py -p COM3 flash               # writes app + partition table + frames.bin
 Readable per-frame lines and a per-quality summary at the end, plus machine-readable rows prefixed `CSV,` (one header row per table) for analysis on the PC:
 ```
 CSV,single,mem,frame,quality,kb,version,core,us
-CSV,split,mem,frame,quality,top_px,bottom_px,core0_us,core1_us,wall_us,start_gap_us,pixels_match
+CSV,single_out,mem,frame,quality,kb,output,us
+CSV,split,mem,frame,quality,top_px,bottom_px,output,core0_us,core1_us,wall_us,start_gap_us,pixels_match
 ```
-`mem` is where the JPEG input was (`psram` / `internal`). `start_gap_us` is how far apart the two cores started (should be a few µs). `pixels_match` is 1 when the two slices together are byte-identical to the whole-frame decode.
+`mem` is where the JPEG input was (`psram` / `internal`). `output` is the output mode (table above); splits other than 50/50 and 40/60 only run with `psram`. `start_gap_us` is how far apart the two cores started (should be a few µs). `pixels_match` is 1 when the two slices together are byte-identical to the whole-frame decode (always 0 for `sram`, which writes no image).
 
 ### Pitfall: waking tasks on your own core
 `app_main` runs on core 0 at low priority. Waking a higher-priority task pinned to core 0 (`xTaskNotifyGive`) preempts the caller immediately, so the next line only runs after that task blocks again. The first version of this benchmark woke core 0's decoder before core 1's, so the two decodes ran one after the other: wall time = core 0 + core 1, and no speed-up at all. Wake tasks on the *other* core first (or wake both through one event-group bit), and record start timestamps so overlap can be verified rather than assumed.
