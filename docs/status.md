@@ -29,7 +29,7 @@ Back to the [README](../README.md).
 | Decision | Why |
 |---|---|
 | **JPEG (MJPEG), not a custom or inter-frame codec** | Codecs that compress better (H.264 intra, WebP, AVIF) are all heavier to decode; on the S3's CPU, JPEG is close to the best trade-off. Parallelism comes from slicing. |
-| **Restart marker on every block row, required** | Lets the ESP cut any frame for two cores at no cost (+0.14% bytes); every row is a possible split, which the adaptive split needs. Without markers one core decodes at ~17 fps, so a frame without them is dropped, not decoded a second way. The NVIDIA backend must verify nvJPEG actually emits them ([details](restart_markers.md)). |
+| **Restart marker on every block row, required** | Lets the ESP cut any frame for two cores at no cost (+0.14% bytes); every row is a possible split, which the adaptive split needs. Without markers one core decodes at ~17 fps, so a frame without them is dropped, not decoded a second way. The NVIDIA backend must verify nvJPEG actually emits them and refuse ESP clients if not; no CPU fallback, since CPU work in the stream path gets starved during games ([details](restart_markers.md)). |
 | **Strips + DMA output** | Keeps the decoder's 768 KB of output out of PSRAM and the shared cache: +20% fps at Q60. Costs 102 KB of internal RAM. |
 | **Adaptive split from moving averages** | Fixed 50/50 can't follow content or Wi-Fi load; the balancer recovers 85-88% of the best possible split under load, for ~1 µs of work per row. |
 | **No blur before encoding** | Same size saving as lowering quality, but visibly worse (smeared text and faces). Frame size is controlled through quality only ([test](benchmarks_esp32s3.md#rejected-blurring-before-encoding-2026-11-01)). |
