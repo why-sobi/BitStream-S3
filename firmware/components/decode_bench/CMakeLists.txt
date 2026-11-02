@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "decode_bench.cpp" "frame_store.cpp" "jpeg_slice.cpp"
     INCLUDE_DIRS "include"
-    PRIV_REQUIRES esp_partition esp_timer esp_psram esp_driver_tsens esp_driver_dma
+    PRIV_REQUIRES esp_partition esp_timer esp_psram esp_driver_tsens esp_driver_dma esp_rom lwip shared net_bench
     LDFRAGMENTS "esp_new_jpeg_iram.lf"
 )
 

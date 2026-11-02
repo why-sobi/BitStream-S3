@@ -2,7 +2,7 @@
 
 Stream a Windows PC's screen over Wi-Fi to an ESP32-S3 driving its own display: a cheap, DIY wireless screen.
 
-> **Status:** the PC side runs end to end; the ESP32-S3 firmware is at the benchmark stage (JPEG decode measured and tuned on real hardware, receiver not written yet). For streaming, a Python receiver and a network simulator still stand in for the ESP and real Wi-Fi. Details: [status and roadmap](docs/status.md).
+> **Status:** the PC side runs end to end; the ESP32-S3 firmware is at the benchmark stage: decode measured and tuned, and the full receive + repair + decode path running over real Wi-Fi, fed by the live host streaming gameplay (no display yet). Details: [status and roadmap](docs/status.md).
 
 ## Why
 A small ESP32-S3 board plus an LCD costs a fraction of a monitor or a streaming stick. The goal is to make it a **wireless display for a PC**: a second "glance" screen for stats, chat or music, a small screen for a game elsewhere in the house, and later the base of a DIY handheld. It's also a learning project: live video through a microcontroller with no video hardware means working through compression, networking and timing yourself.
@@ -30,6 +30,8 @@ The host captures, scales and JPEG-encodes on the GPU ([Vkit](https://github.com
 | Gameplay at 30 FPS, 13.5-20 Mbps, 1% simulated loss | 28-29.5 fps arrive whole; quality Q38-Q91 depending on content |
 | ESP32-S3 decode, 800x480, 2 cores, Wi-Fi off | **36.9 fps at Q60**, 33.0 at Q75, 26.0 at Q90 (out of the box: 26.6 / 24.3 / 19.6) |
 | Same, with a simulated 25% Wi-Fi load on core 0 | **32.8 fps at Q60** with the adaptive split (28.7 with a fixed 50/50 split) |
+| ESP32-S3 over Wi-Fi (phone hotspot), raw UDP | lossless up to **20 Mbps**; receiving costs ~1.9% of core 0 per Mbps |
+| ESP32-S3 end to end, live host, 7 games of YouTube gameplay (phone hotspot, 13.5 Mbps cap) | **0 frames lost** in ~17 min; **26-29 fps** decoded, limited by decode time on ~50 KB frames (heavy games) and host send stalls on the PC's Wi-Fi |
 
 Details: [host and network benchmarks](docs/benchmarks_host.md), [ESP32-S3 decode benchmarks](docs/benchmarks_esp32s3.md).
 

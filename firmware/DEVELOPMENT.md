@@ -43,15 +43,18 @@ firmware/
 ├── DEVELOPMENT.md          # this file
 ├── main/                   # the "main" component: app_main()
 │   ├── CMakeLists.txt      # lists sources + the components main depends on
+│   ├── Kconfig.projbuild   # "BitStream app": which benchmark app_main runs -> section 11
 │   └── main.cpp
 ├── components/             # our own components, picked up automatically
-│   └── decode_bench/       # JPEG decode benchmark                    -> section 9
-│       ├── Kconfig.projbuild     # its menuconfig options             -> section 10
-│       └── esp_new_jpeg_iram.lf  # linker fragment: decoder in IRAM   -> section 10
+│   ├── decode_bench/       # JPEG decode benchmark (section 9) + stream benchmark (section 11)
+│   │   ├── Kconfig.projbuild     # its menuconfig options             -> section 10
+│   │   └── esp_new_jpeg_iram.lf  # linker fragment: decoder in IRAM   -> section 10
+│   └── net_bench/          # Wi-Fi join + UDP receive benchmark       -> section 11
 ├── tools/
 │   └── pack_frames.py      # packs bench/frames into bench/frames.bin -> section 9
 ├── bench/
-│   ├── configs/            # sdkconfig overlays for tuning experiments -> section 10
+│   ├── configs/            # sdkconfig overlays for tuning experiments -> sections 10, 11
+│   │   └── wifi.local.defaults   # your Wi-Fi credentials (git-ignored) -> section 11
 │   ├── frames/             # test JPEGs captured from the host (<game>/q<Q>/frame_N.jpg)
 │   └── frames.bin          # packed frames, flashed to the `frames` partition (generated)
 ├── managed_components/     # downloaded registry packages (NOT committed) -> section 7
@@ -416,3 +419,48 @@ idf.py -B build-e2 -p COM3 monitor
 Once an experiment wins, move its options into `sdkconfig.defaults` (with a comment saying why) and regenerate (section 4).
 
 Some options only build in specific combinations: 120 MHz PSRAM on the S3, for example, forces 120 MHz flash, and the build fails with `MSPI_TIMING_..._MODULE_CLK_80M... undeclared` otherwise. When an option is marked "READ DOCS FIRST" in menuconfig, read its help (`?`) before trying it.
+
+---
+
+## 11. Network benchmarks (Wi-Fi)
+
+Two more benchmarks, chosen in `idf.py menuconfig` > "BitStream app" (`main/Kconfig.projbuild`) or by an overlay: the **UDP receive benchmark** (`components/net_bench`, raw throughput and CPU cost) and the **stream benchmark** (`stream_bench_run()` in `components/decode_bench`, the whole receive + repair + decode path). Results: [`docs/benchmarks_esp32s3.md`](../docs/benchmarks_esp32s3.md#over-wi-fi-2026-11-02).
+
+### Wi-Fi credentials
+Never in code and never committed. Create `bench/configs/wifi.local.defaults` (the `*.local.defaults` pattern is git-ignored):
+```
+CONFIG_BENCH_WIFI_SSID="your network"
+CONFIG_BENCH_WIFI_PASSWORD="your password"
+```
+and pass it last in `SDKCONFIG_DEFAULTS`. To switch networks, edit the file, delete that build directory's `sdkconfig` and rebuild (defaults only apply when `sdkconfig` is generated), or change "BitStream network benchmark" in menuconfig. The ESP's 2.4 GHz radio can't join 5 GHz-only networks. The PC must be on the same network: the PC tools send straight to the IP the ESP prints.
+
+### UDP receive benchmark
+```powershell
+idf.py -B build-net -D SDKCONFIG=build-net/sdkconfig `
+       -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;bench/configs/net.defaults;bench/configs/wifi.local.defaults" `
+       -p COM3 app-flash monitor
+python tests/udp_blast.py --ip <ESP IP>            # second terminal: 5..50 Mbps, 10 s per step
+```
+The ESP prints a line per second and a summary per rate step: received Mbps, loss (from sequence numbers), reordering, CPU load per core (from the idle tasks' run time, `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS`) and RSSI.
+
+### Stream benchmark
+```powershell
+idf.py -B build-stream -D SDKCONFIG=build-stream/sdkconfig `
+       -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;bench/configs/iram.defaults;bench/configs/cache.defaults;bench/configs/net.defaults;bench/configs/stream.defaults;bench/configs/wifi.local.defaults" `
+       -p COM3 app-flash monitor
+python tests/stream_replay.py --ip <ESP IP>        # second terminal: 4 games x Q60/Q75, 15 s each, capped at 13.5 Mbps
+```
+It needs the `frames` partition (section 9) for its start-up calibration: one stored frame decoded with Wi-Fi off and on, to compare with the decode benchmark. `stream_replay.py` sends the stored frames exactly like the host (chunks, parity, pacing), with restart markers added by `jpegtran`; `--mbps`, `--fps`, `--pace`, `--qualities`, `--games`, `--no-fec` change the test; `--modes decode,rx,core1` plays each game in several ESP modes back to back: `rx` receives and repairs without decoding, `core1` decodes on core 1 only (core 0 only receives). Alternating `decode,rx` separates losses caused by decoding from losses on the link, even when the link drifts.
+
+**Live host:** the same firmware decodes the real host's stream. Reset the ESP (it switches to live mode until a replay phase packet arrives: no CRC check, phase name `live`) and run `build\host\BitStreamer-S3-Host.exe -i <ESP IP> -f 30`. The host needs Quick Sync's restart markers (it prints `Restart markers: 29 per frame` at 800x480, or a warning). Besides the replay's numbers the ESP prints, per second and per phase, chunks lost, the longest run of consecutive lost chunks in a frame (bursts: buffers overflowing; scattered: the air), the longest gap between packets of one frame, and RSSI. For Wi-Fi/lwIP buffers in internal RAM, build without `iram.defaults` and add `bench/configs/stream_wifi_internal.defaults` after `stream.defaults` (own build directory). A phase packet before each game tells the ESP the phase name and the frames' CRCs, so it checks every frame it decodes. The ESP prints a line per second and a `PHASE` summary per game: received / decoded fps, decode time, split, repaired chunks, lost and skipped frames, CPU load, CRC errors.
+
+### Internal RAM: the constraint
+Decoder code in IRAM, caches, 4 strip buffers (102 KB) and Wi-Fi (~70 KB) only just fit; the stream build leaves ~14 KB. Things that made it fit (all in `stream.defaults` or the code), in order of value: D-cache 32 KB instead of 64 (no decode cost with strips + DMA), only the strip decoders opened, the receive/controller task stacks in PSRAM (`xTaskCreatePinnedToCoreWithCaps(..., MALLOC_CAP_SPIRAM)`), lwIP's code in flash, Wi-Fi/lwIP dynamic buffers in PSRAM (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`). Watch the `internal RAM free` lines at start-up after any change.
+
+### Pitfalls met here
+- **Check every task creation.** Out of internal RAM, `xTaskCreate*` returns `pdFAIL` and leaves the handle `NULL`; the first `xTaskNotifyGive` on it then asserts (`xTaskGenericNotify ... (xTaskToNotify)`) and the board reboots in a loop.
+- **Waking workers from either core:** `run()` wakes the worker on the *other* core first (section 9's pitfall, generalised). Called from core 1, the old core-1-first order made the halves decode one after the other.
+- **Sequence restarts:** a sender that restarts its frame numbers looks like late packets of old frames; treat a jump of more than a few dozen frames backwards as a restart.
+- **`CONFIG_ESP_WIFI_RX_BA_WIN` must be at most 2 x `CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM`**, or `wifi_init.c` fails to build with an `#error`.
+- **ESP-IDF 6 renamed the bandwidth constants:** `WIFI_BW20` / `WIFI_BW40`, not `WIFI_BW_HT20` / `WIFI_BW_HT40`. `esp_wifi_get_bandwidth` reports the configured bandwidth, not what the AP agreed to; the `wifi:connected ... BW20` log line shows the real one.
+- **Flashing while a serial monitor holds the port** fails with "port is busy"; close the monitor first. If Windows says "a device attached to the system is not functioning", unplug and replug the board.

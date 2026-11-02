@@ -7,6 +7,8 @@
 #include "esp_system.h"
 
 #include "decode_bench.hpp"
+#include "net_bench.hpp"
+#include "sdkconfig.h"
 #include "protocol.hpp" // from shared/include, proves the shared component is wired up
 
 // ESP-IDF calls app_main with C linkage, so a C++ file has to export it as extern "C"
@@ -23,5 +25,11 @@ extern "C" void app_main(void) {
     std::printf("[BitStream] protocol magic 0x%02X, video ports %u/%u\n",
                 PROTOCOL_MAGIC, ESP1_VID_PORT_CORE0, ESP1_VID_PORT_CORE1);
 
+#if CONFIG_BITSTREAM_APP_NET_BENCH
+    net_bench_run();
+#elif CONFIG_BITSTREAM_APP_STREAM_BENCH
+    stream_bench_run();
+#else
     decode_bench_run();
+#endif
 }

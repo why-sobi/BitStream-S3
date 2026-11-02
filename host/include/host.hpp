@@ -80,6 +80,7 @@ class BitStreamHost {
 
     bool pipeline_ready{false};               // scaler + encoder initialised on the canvas's current device
     bool has_scaled_frame{false};             // scaler holds at least one frame to encode
+    bool markers_checked{false};              // first frame checked for restart markers (see setup_payload)
     uint64_t pipeline_generation{UINT64_MAX}; // canvas.generation() the scaler/encoder were built against (MAX = never built)
 
     uint16_t frame_sequence_id{0};

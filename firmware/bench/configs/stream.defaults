@@ -1,0 +1,11 @@
+# Stream benchmark (receive + repair + decode). Build with:
+#   sdkconfig.defaults;bench/configs/iram.defaults;bench/configs/cache.defaults;bench/configs/net.defaults;bench/configs/stream.defaults;bench/configs/wifi.local.defaults
+CONFIG_BITSTREAM_APP_STREAM_BENCH=y
+
+# Internal RAM is the constraint: decoder in IRAM (~64 KB) + caches + 4 strips (102 KB) + Wi-Fi (~70 KB) don't all fit.
+# Cutting Wi-Fi's receive settings to make room capped reception at ~9.5 Mbps, so keep net.defaults' throughput
+# settings (16 static RX buffers, block-ack window 32, Wi-Fi code in IRAM) and pay with the D-cache instead (64 -> 32 KB).
+CONFIG_ESP32S3_DATA_CACHE_32KB=y
+# lwIP's code stays in flash (its IRAM optimisation is ~10-15 KB), Wi-Fi/lwIP dynamic buffers in PSRAM where possible
+CONFIG_LWIP_IRAM_OPTIMIZATION=n
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y

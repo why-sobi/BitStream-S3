@@ -77,6 +77,7 @@ void BitStreamHost::tick() { // captures and scales on the GPU, result stays in 
     if (this->canvas.generation() != this->pipeline_generation) {
         this->pipeline_generation = this->canvas.generation();
         this->has_scaled_frame = false;
+        this->markers_checked = false;
         this->jpeg_frame = {};
 
         const auto& monitors = this->canvas.get_monitor_offsets();
@@ -129,6 +130,21 @@ void BitStreamHost::setup_payload() {
 
     // Encode straight from VRAM; only the compressed JPEG lands in RAM
     this->jpeg_frame = this->encoder.encode_texture(this->scaler.get_scaled_texture().Get());
+
+    // The ESP32-S3 splits frames between its cores at restart markers and drops frames without them.
+    // Check the first frame after each pipeline (re)build that the encoder really emitted them.
+    if (!this->markers_checked && !this->jpeg_frame.empty()) {
+        this->markers_checked = true;
+        size_t rst = 0;
+        for (size_t i = 0; i + 1 < this->jpeg_frame.size(); ++i) {
+            if (this->jpeg_frame[i] == 0xFF && (this->jpeg_frame[i + 1] & 0xF8) == 0xD0) ++rst; // RST0-7
+        }
+        if (rst) {
+            std::cout << std::format("[BitStreamHost] Restart markers: {} per frame\n", rst);
+        } else {
+            std::cerr << "[BitStreamHost] WARNING: the encoder emitted no restart markers, the ESP32-S3 will drop every frame\n";
+        }
+    }
 }
 
 size_t BitStreamHost::send_payload() {

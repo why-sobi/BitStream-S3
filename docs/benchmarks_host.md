@@ -23,6 +23,25 @@ All numbers come from **one PC (Intel iGPU, 1366x768 monitor) streaming to itsel
 
 Without FEC, one lost packet anywhere in a ~40-chunk frame throws the whole frame away; with parity a frame is only lost if two chunks go missing in the same group of 8.
 
+## Host loop over a real Wi-Fi uplink (2026-11-02)
+Live streaming to the ESP32-S3 over a phone hotspot, the PC on the same hotspot over Wi-Fi (Intel AC 3165, 65 Mbps link), 30 FPS cap, 13.5 Mbps rate control, YouTube gameplay clips played fullscreen. Per 75 s clip (from the host's per-second stats):
+
+| Clip | Mbps | Loop steps/s | New captures/s | Sent fps | Send avg / max |
+|---|---|---|---|---|---|
+| Hollow Knight | 8.3 | 30.0 | 29.0 | 28.6 | 17.1 / 321 ms |
+| Elden Ring | 10.5 | 29.7 | 28.7 | 28.3 | 17.8 / 84 ms |
+| Cyberpunk 2077 | 6.9 | 29.6 | 28.7 | 28.3 | 17.5 / 173 ms |
+| Forza Horizon 5 | 9.4 | 29.3 | 27.4 | 27.0 | 18.5 / 118 ms |
+| CoD BO6 | 11.1 | 28.9 | 28.1 | 27.4 | 19.8 / 169 ms |
+| Tekken 8 | 11.1 | 28.3 | 27.2 | 26.6 | 21.1 / 248 ms |
+| Fortnite | 10.7 | 27.7 | 26.8 | 26.0 | 22.3 / 258 ms |
+
+Capture (~1.4 ms) and encode (~3.2 ms) are not the issue. Two things cost the missing 2-4 fps:
+- **Send stalls, and a loop that doesn't catch up.** A frame's packets are paced over half the interval (~16.7 ms), so a send should take ~17 ms; it averaged 17-22 ms with stalls of 80-320 ms. The send is blocking: when the PC's Wi-Fi uplink can't keep up (on this hotspot it tops out at ~13.5 Mbps, see `udp_blast`), `send_to` waits. The main loop schedules each step from the start of the previous one (`frame_start + frame_duration`), so an overrun is never made up: a 300 ms stall loses ~9 ticks, and small overruns slowly drift the schedule. Steps fall with bitrate (30.0/s at 8 Mbps, 27.7/s at 10.7 Mbps), but stalls occur at 6 Mbps too, so the PC's Wi-Fi also stalls on its own. The ESP saw the same stalls as 60-320 ms gaps between packets of one frame, with no loss.
+- **No new screen content on some ticks** (~1/s): the clips played at 30 fps on a clock unsynchronised with the host's 30 Hz loop. A test artifact: with the clips at 60 fps, new captures matched loop steps within ~0.2/s.
+
+Possible fixes, not done: schedule ticks on a fixed grid (`next += frame_duration`, resync if more than a frame behind) so short overruns are absorbed; send from a separate thread so a stalled uplink doesn't hold up capture and encode (a stalled frame is still late, but the next one is ready); a wired PC removes the uplink stalls altogether.
+
 ## Gameplay video: quality per bitrate at 30 FPS
 Measured 2026-10-30. Gameplay videos played fullscreen on YouTube, captured as the host would capture a game, so this measures **how much picture quality a bitrate buys** on gameplay-like content (not the GPU load of running a game).
 

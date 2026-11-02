@@ -1,0 +1,3 @@
+# Diagnostic (Test B): Wi-Fi/lwIP buffers in internal RAM instead of PSRAM. To make room, the decoder's code stays in
+# flash: build WITHOUT iram.defaults. Use after stream.defaults.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=n

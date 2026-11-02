@@ -1,0 +1,18 @@
+menu "BitStream network benchmark"
+
+    config BENCH_WIFI_SSID
+        string "Wi-Fi SSID"
+        default ""
+        help
+            Network to join. Keep real credentials out of git: put them in bench/configs/wifi.local.defaults
+            (git-ignored) and pass that file in SDKCONFIG_DEFAULTS. See DEVELOPMENT.md.
+
+    config BENCH_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+
+    config BENCH_NET_PORT
+        int "UDP port to listen on"
+        default 5001
+
+endmenu

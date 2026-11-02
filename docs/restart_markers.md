@@ -17,16 +17,16 @@ Each segment between markers is then **fully independent**. A decoder can start 
 
 With 4:2:0, a block (MCU) is 16x16 pixels, so an 800 px wide frame has 50 blocks per 16-pixel row. **`RestartInterval = 50` puts a marker at the start of every block row**: 30 rows at 480 px, so 29 markers per frame.
 
-## The change (when/if adopted)
-In the Vkit submodule, `host/external/Vkit/encoder/src/encoder_intel.cpp:174`:
+## The change
+**Quick Sync: done (2026-11-02).** In the Vkit submodule, `encoder/src/encoder_intel.cpp`:
 
 ```cpp
-params.mfx.RestartInterval = 0;     // today: no restart markers
-params.mfx.RestartInterval = 50;    // proposed: one marker per 16-px block row (800 px / 16)
+params.mfx.RestartInterval = static_cast<mfxU16>(align16(desc_.width) / (nv12 ? 16 : 8)); // one marker per MCU row
 ```
 
-Things to settle before making it permanent:
-- **Tie it to the output width** (`width / 16` for 4:2:0) instead of hard-coding 50, so other resolutions still get one marker per row.
+Tied to the width, so every resolution gets one marker per row (MCUs are 16x16 for 4:2:0, 8x8 for 4:4:4). It survives `set_quality()`, which resets the encoder from its current parameters. The host (`host.cpp`, `setup_payload`) counts the RST markers in the first frame after each pipeline build and prints `Restart markers: 29 per frame` at 800x480, or a warning if there are none. Verified live: the ESP decoded ~17 minutes of streamed gameplay with no frame missing its markers.
+
+Still to do:
 - **nvJPEG backend** (`encoder_nvidia.cpp`): nvJPEG has `nvjpegEncoderParamsSetRestartInterval(params, interval_in_MCUs, stream)` (default 0 = none), but per NVIDIA's docs (nvJPEG 13.4) *"Restart interval is only supported when hardware encode engines are available, otherwise it is ignored."* Hardware JPEG encode engines are a feature of some (mostly data-centre) GPUs; on a typical GeForce, nvJPEG encodes on the CUDA cores, so the call most likely succeeds and silently emits no markers (unverified, no NVIDIA GPU here). So: call it with `width / 16`, then check the first encoded frame for a DRI marker (`FF DD`). If it's missing, the host refuses to stream to an ESP client with a clear error. **No CPU fallback:** adding markers on the CPU (what `jpegtran -restart 1` does) costs ~3.5-4.5 ms per frame on one core of an i5-6300U, and CPU work in the streaming path is exactly what got starved during gameplay when the encoder was libjpeg-turbo (commit `e73105d`). The host's per-frame work stays on the GPU. Untested: no NVIDIA GPU here; the nvJPEG behaviour above is from NVIDIA's documentation only.
 - **No fallback on the ESP**: we control both encoders, so markers on every block row are part of the stream's contract. The receiver's slicer already validates this while indexing rows; a frame that fails is dropped and logged like a corrupt frame, not decoded through a second path.
 - **It's a submodule change**: it gets committed in Vkit, then the submodule pointer updated here.

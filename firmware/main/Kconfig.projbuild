@@ -1,0 +1,17 @@
+menu "BitStream app"
+
+    choice BITSTREAM_APP
+        prompt "What app_main runs"
+        default BITSTREAM_APP_DECODE_BENCH
+
+        config BITSTREAM_APP_DECODE_BENCH
+            bool "JPEG decode benchmark (components/decode_bench)"
+
+        config BITSTREAM_APP_NET_BENCH
+            bool "UDP receive benchmark (components/net_bench)"
+
+        config BITSTREAM_APP_STREAM_BENCH
+            bool "Stream benchmark: receive + repair + decode (decode_bench, stream_bench_run)"
+    endchoice
+
+endmenu

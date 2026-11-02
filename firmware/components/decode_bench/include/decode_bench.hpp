@@ -7,3 +7,7 @@
 //     strips in internal RAM copied out by the CPU or by GDMA (see docs/esp32s3_decode_tuning.md, E3)
 // Prints readable per-frame lines plus CSV rows (prefix "CSV,") for analysis on the PC.
 void decode_bench_run();
+
+// Streaming benchmark: receive the stored frames from tests/stream_replay.py over Wi-Fi (protocol.hpp chunks + FEC),
+// repair, and decode each on both cores; prints received/decoded fps, losses, decode time and CPU load per core.
+void stream_bench_run();

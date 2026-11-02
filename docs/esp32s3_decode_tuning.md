@@ -120,6 +120,9 @@ Two cores can at best halve one core's time. Where the rest goes, Q60, all games
 ## PSRAM at 120 MHz (not run)
 120 MHz octal PSRAM is behind ESP-IDF's experimental switch: Espressif warns PSRAM access can crash at random if the chip's temperature drifts ~20 °C from where it booted. On the S3 it also forces flash to 120 MHz (ESP-IDF only ships timing tables for core 240 MHz / module 120 MHz), which needs the flash chip's High Performance Mode and a **new bootloader**. If the module's flash doesn't support HPM, the board won't boot until it's reflashed normally. Too risky for a setting that could never ship; skipped.
 
+## Follow-up: cache size after E3 (2026-11-02)
+Once Wi-Fi was in the build, internal RAM ran out (see [Over Wi-Fi](benchmarks_esp32s3.md#internal-ram-budget)), so the D-cache went back from 64 to 32 KB. With E3's strips + DMA the decoder's output no longer passes through the D-cache, and the bigger cache turned out to gain nothing: 2 cores 50/50, Dark Souls 3 Q60 20.0 ms (32 KB) vs. 19.9 ms (64 KB), Tekken 8 Q60 34.2 vs. 34.2 ms. So E2's D-cache step only mattered *before* E3; with E3, keep the 32 KB I-cache and 32 KB D-cache.
+
 ## Conclusions
 1. **With E3, 30 fps at 800x480 holds through Q75 on average (33.0 fps), and Q60 reaches 36.9 fps, with Wi-Fi off.** The hardest content (Tekken 8, 63 KB at Q60) sits right at 30.0 fps; Q90 averages 26 fps.
 2. Out of the box, two cores reached 26.6 fps at Q60. Three changes got that to 36.9 fps (1.39x): decoder code in IRAM, the largest caches, and keeping the decoder's output out of PSRAM (strips + DMA). Each one cut traffic on the shared cache and external-memory bus.

@@ -60,6 +60,94 @@ Tested with each game's 4 frames looped as a stand-in stream, against fixed 50/5
 - Weakest case: Dark Souls 3 under load (~45% of the oracle's gain), because one of its 4 test frames is a different scene; a real stream's consecutive frames are far more alike.
 - The load is a smooth stand-in; real Wi-Fi load comes in bursts tied to the bitrate and still has to be measured.
 
+## Over Wi-Fi (2026-11-02)
+First measurements with the S3 on a real network. **Network:** a phone hotspot (Infinix SMART 5), 2.4 GHz channel 1, 802.11n 20 MHz, ESP RSSI -53 to -58 dBm, power save off. The PC was on the same hotspot over Wi-Fi, so every packet crosses the air twice (PC to phone, phone to ESP); a router with the PC on Ethernet should do better. How to run both tests: [`firmware/DEVELOPMENT.md` section 11](../firmware/DEVELOPMENT.md#11-network-benchmarks-wi-fi).
+
+### Raw UDP throughput (`net_bench` + `tests/udp_blast.py`)
+1208-byte packets (stream chunk size), evenly paced, 10 s per rate. Nothing else running on the ESP; Wi-Fi/lwIP buffers from Espressif's S3 throughput example.
+
+| Offered | Received | Loss | CPU core 0 | CPU core 1 |
+|---|---|---|---|---|
+| 10 Mbps | 10.0 Mbps | 0% | 19.6% | 0% |
+| 15 Mbps | 15.0 Mbps | 0% | 28.2% | 0% |
+| 20 Mbps | 19.5 Mbps | 0% | 34.3% | 0% |
+| 25 Mbps | 16.5 Mbps | 31% | 29.2% | 0% |
+| 30-50 Mbps | ~12 Mbps | 59-63% | 20-27% | 0% |
+
+- **Lossless up to 20 Mbps** on this link (one start-up loss of 0.8% at 5 Mbps aside).
+- **Above ~20 Mbps it collapses rather than levels off:** the PC's own uplink (it pushed 33 Mbps) crowds the shared channel. Overshooting the link is worse than staying under it, so the host shouldn't guess: receiver feedback is needed.
+- **Receiving costs ~1.9% of core 0 per Mbps, ~25% at 13.5 Mbps,** matching the 25% stand-in load used for the adaptive split. Core 1 stays idle.
+
+### Streaming end to end (`stream_bench` + `tests/stream_replay.py`)
+The whole receive path except the display: core 0 receives and reassembles into PSRAM, repairs single losses from parity, a controller on core 1 takes the newest complete frame, checks its CRC and decodes it on both cores (strips + DMA, adaptive split). The PC replays the stored frames (with restart markers) exactly as the host sends: protocol.hpp chunks, 1 parity per 8, paced over half the frame interval, 30 fps, **capped at 13.5 Mbps** like the host's rate control (stored frames can't be re-encoded, so frames over budget are held back, as at the host's quality floor). 15 s per phase.
+
+| Phase | Sent | Decoded (of sent) | Frames lost | Decode time |
+|---|---|---|---|---|
+| Dark Souls 3 Q60 (20 KB) | 30 fps, 5.6 Mbps | **30 fps (100%)** | 0 | 21.8 ms |
+| Dark Souls 3 Q75 (24 KB) | 30 fps, 6.9 Mbps | **30 fps (99%)** | 0.06/s | 24.2 ms |
+| Elden Ring Q60 (37 KB) | 30 fps, 10.5 Mbps | 26 fps (86%) | 2.0/s | 29.7 ms |
+| CoD BO6 Q60 (50 KB) | 28 fps, 13.5 Mbps | 15 fps (53%) | 12.5/s | 33.0 ms |
+| Tekken 8 Q60 (63 KB) | 23 fps, 13.6 Mbps | 13 fps (55%) | 9.2/s | 36.5 ms |
+| Elden Ring / CoD / Tekken Q75 | 18-29 fps, 13.6 Mbps | 10-16 fps (55-59%) | 7.7-12/s | 33-41 ms |
+
+- **The path works:** every decoded frame's CRC matched the original (0 bad in ~3,000), every frame had its restart markers, and FEC repaired what it could.
+- **Decoding holds up under receive load:** Dark Souls 3 Q60 takes 21.8 ms while receiving vs. 20.0 ms idle (+9%), and the adaptive split moves rows to core 1 (down to 183-195/297-285 on heavy frames) to make room for core 0's network work. Light content streams at a full 30 fps.
+- **But reception tops out at ~10 Mbps while decoding,** so everything above that loses frames in bursts (FEC repairs only 1-3 chunks/s; bursts take out several chunks per group). Without decoding the same firmware and settings received the full 13.6 Mbps, and the raw test reached 20 Mbps, so decoding seemed to interfere with receiving, and not through CPU time: core 0 was only ~50% busy in the lossy phases. Pacing isn't it either: spreading packets over the whole frame interval instead of half gave the same ~10 Mbps. Follow-up tests below; the cause isn't settled.
+
+### Chasing the reception problem (Tests A and B)
+- **A 9.5 Mbps cap doesn't avoid it:** Elden Ring, CoD and Tekken still lost 2.6-4.9 frames/s at 9.5 Mbps, so it isn't a clean ceiling just under 10 Mbps.
+- **Test A, decode on core 1 only** (core 0 only receives, ~20% busy), 13.5 Mbps cap, Q60: losses unchanged (CoD 16.0 vs. 15.5 frames/s, Tekken 10.9 vs. 12.4). **Core 0's CPU time is not the cause.**
+- **Test B, Wi-Fi/lwIP buffers in internal RAM** (`stream_wifi_internal.defaults`; room made by keeping the decoder's code in flash): no lost frames and no repaired chunks in any phase, both modes. **But inconclusive:** during this test the PC's own uplink to the phone dropped from ~33 to ~10 Mbps (`udp_blast` could only push 10.5 Mbps), so only ~8 Mbps was offered, and the Test A firmware rerun under the same conditions was also lossless. Whether the PSRAM buffers or the hotspot link at higher rates caused the earlier losses needs a stable network (a router, PC on Ethernet) at 13.5 Mbps.
+- **Side result: the decoder's code no longer needs IRAM.** From flash it decodes in 20.3 vs. 20.0 ms (Dark Souls 3 Q60) and 35.8 vs. 34.2 ms (Tekken 8 Q60), like the D-cache after strips + DMA. Leaving it in flash frees ~64 KB: with the Wi-Fi buffers internal, 95 KB stays free instead of 14 KB.
+
+### Live host and the reception problem revisited (2026-11-02, evening)
+Two phone hotspots this time (Infinix SMART 5 on channel 6, then TECNO CAMON 15 on channel 6), ESP RSSI -45 to -53 dBm, PC on the same hotspot over Wi-Fi (65 Mbps link). Stream firmware with Wi-Fi/lwIP buffers in **PSRAM** (the build that lost frames before).
+
+**Raw UDP on the TECNO hotspot:** the PC can't send faster than ~13.5 Mbps (its `sendto` blocks; every packet crosses the air twice on one channel), and **all of it arrives: 0% loss at every offered rate from 5 to 30 Mbps.** On this network the link ceiling is the PC's uplink, right at the host's 13.5 Mbps cap.
+
+**Replay, decode vs. receive-only back to back** (`stream_replay.py --modes decode,rx`, Q60, 15 s each): **0 lost chunks and 0 repairs in every phase, decoding or not, on both hotspots**, up to 12.7 Mbps (CoD/Tekken held at the cap). The same build lost 9-12 frames/s on CoD/Tekken in the first test.
+
+**Live host, real gameplay:** `BitStreamer-S3-Host` (Quick Sync, now with a restart marker per MCU row, 29 per frame) captured a 1366x768 screen playing YouTube gameplay clips fullscreen (75 s each, 1080p60 sources pre-scaled to 1366x768 at 30 fps), and streamed at 30 fps with rate control (13.5 Mbps cap, Q30-70). The ESP decoded live frames (no CRC check possible; restart markers present in all).
+
+| Clip | Host fps | Mbps | KB/frame | Quality avg (range) | ESP decoded fps | Decode | Skipped (ESP too slow) | Lost frames / chunks |
+|---|---|---|---|---|---|---|---|---|
+| Forza Horizon 5 (driving) | 27.0 | 9.4 | 43.0 | 69 (52-70) | 26.9 | 28.8 ms | 0.5/s | **0 / 0** |
+| CoD BO6 (multiplayer) | 27.4 | 11.1 | 49.6 | 54 (35-70) | 27.0 | 31.3 ms | 0.8/s | **0 / 0** |
+| Elden Ring (Limgrave) | 28.3 | 10.5 | 45.5 | 68 (52-70) | 27.9 | 30.1 ms | 0.9/s | **0 / 0** |
+| Tekken 8 (ranked match) | 26.6 | 11.1 | 50.9 | 34 (30-47) | 25.9 | 31.9 ms | 1.2/s | **0 / 0** |
+| Cyberpunk 2077 (dark interior) | 28.3 | 6.9 | 29.9 | 70 | 28.7 | 24.0 ms | 0.2/s | **0 / 0** |
+| Fortnite | 26.0 | 10.7 | 50.0 | 60 (51-70) | 25.4 | 31.3 ms | 1.1/s | **0 / 0** |
+| Hollow Knight (2D) | 28.6 | 8.3 | 35.3 | 70 | 28.9 | 26.1 ms | 0.1/s | **0 / 0** |
+
+A first run with the clips played at their source 1080p60 (the player only managed 28-35 fps) gave the same: 0 lost, 0 repaired over 8.5 minutes. In ~17 minutes of live streaming, no chunk was lost and FEC never had to repair anything.
+
+- **The ~10 Mbps reception problem did not reproduce**, not on replayed frames, not live, and decoding made no difference to reception (interleaved A/B). So the earlier losses most likely came from the hotspot link at the time (RSSI then -53 to -58 dBm on channel 1, and its uplink was seen degrading mid-test), not from the ESP decoding or PSRAM buffers. Not proven for rates above ~12.7 Mbps: this network can't carry more from a Wi-Fi PC.
+- **The limit is now decoding, not the network.** Rate control holds heavy games at ~50 KB/frame, where decoding takes ~31-32 ms with the receive load, so the ESP skips 1 frame/s or so (26-28 of 30 fps). Tekken's water and foliage push quality down to 30-47 to stay within the bitrate.
+- **The host sent 26-28 fps, not 30,** for two reasons, both on the PC side (see [host benchmarks](benchmarks_host.md#host-loop-over-a-real-wi-fi-uplink-2026-11-02)): its send call stalls for up to ~300 ms when the PC's Wi-Fi uplink pushes back, and the main loop never makes up a missed tick (27.7-30.0 loop steps/s); and with the clips at 30 fps, about 1 tick a second found no new screen content, because player and capture run on unsynchronised 30 Hz clocks. Played at 60 fps (Cyberpunk, Hollow Knight, 45 s each) every tick but ~0.2/s saw a new frame, so the second cause is a test artifact; real games render at 60+ fps.
+- **Packet gaps inside a frame reached 100-180 ms** without any loss: sender-side stalls (the PC's Wi-Fi uplink or the host), absorbed by the receive buffers.
+
+### Internal RAM budget
+The S3 has ~220-235 KB of internal RAM for allocations once the code that needs it is placed. Measured in the stream build:
+
+| | Free internal RAM |
+|---|---|
+| At start (decoder code in IRAM, Wi-Fi driver linked) | 235 KB |
+| + 4 strip buffers (102 KB) | 133 KB |
+| + the 2 strip decoders and their tasks, + Wi-Fi up (Wi-Fi alone ~70 KB: driver, 16 static RX buffers, tasks) | **14 KB** |
+
+It doesn't fit with the decode tuning as benchmarked (64 KB D-cache): Wi-Fi failed to start, and later tasks failed to get stacks. What made it fit:
+- **D-cache 64 to 32 KB: free now.** With strips + DMA the 768 KB of output no longer passes through the cache, so the bigger cache stopped mattering: 20.0 vs. 19.9 ms (Dark Souls 3), 34.2 vs. 34.2 ms (Tekken 8).
+- Opening only the strip decoders (the decode benchmark also opens whole-frame ones).
+- The receive and controller tasks' stacks in PSRAM (`xTaskCreatePinnedToCoreWithCaps`); the decode workers keep internal stacks.
+- lwIP's code in flash, Wi-Fi/lwIP dynamic buffers in PSRAM (`SPIRAM_TRY_ALLOCATE_WIFI_LWIP`).
+
+Cutting Wi-Fi's own receive settings instead (10 static buffers, block-ack window 16, its code out of IRAM) also freed room, but made no difference to the ~10 Mbps ceiling, so those settings are back at their throughput values.
+
+### Bugs the streaming test found
+- **Decoding ran on one core at a time from core 1:** `run()` woke core 1's worker first, which is right when called from core 0 (the decode benchmark) but preempts the caller when called from core 1 (the stream controller), so the halves decoded one after the other (42 ms instead of 21). It now wakes the other core's worker first, whichever core calls it.
+- **A restarted sender was ignored:** frame numbers restarting at 0 looked like late packets of old frames until they caught up. A jump of more than 64 frames backwards now resyncs. The host has the same issue on restart; `ports.py` only escapes it by being restarted with it.
+- **Out of RAM failed late:** task creation wasn't checked, so the first frame crashed on a missing task. Creation is now checked and reported.
+
 ## Decode time vs. frame size
 Least-squares fit over the 48 frames (out-of-the-box configuration, max error ~3 ms): **1 core 40.4 ms + 0.44 ms/KB, 2 cores 24.8 ms + 0.30 ms/KB.** Most of the time is fixed per-pixel work (IDCT, colour conversion, writing 768 KB), so lowering quality helps only so much. The tuning cut the fixed part most, so small frames gained the most (Dark Souls 3 +29%, Tekken 8 Q90 +8%). Under load, two cores need frames of roughly **45-50 KB or less** for 30 fps.
 
@@ -85,3 +173,13 @@ Idea: a Gaussian blur before the JPEG encode removes fine detail, so frames get 
 | No blur, lower Q (32-48) to the same size | 31.0 KB | **34.8 dB** | **0.940** |
 
 Blur does shrink frames (σ 1.0: -25% on average, -28% on Tekken and CoD), but **lowering the quality shrinks them just as much and looks better**: side by side, blur smears HUD text, kill-feed names and faces, while the same-size lower-quality frame keeps them readable. Decode time follows size, so speed is the same either way. JPEG's quantiser already drops high frequencies selectively; a blur drops them everywhere, including edges and text. **Decision: no blur stage; frame size is controlled through quality (rate control) only.**
+
+**Bilateral filter (edge-preserving smoothing), same test, after the downscale** (OpenCV `bilateralFilter`; our frames are captured post-downscale, so "before" couldn't be tested):
+
+| Q60 average, all games | Size | SSIM | Same size, no filter, lower Q |
+|---|---|---|---|
+| Light (d 5, σcolour 20) | 39.7 KB (-8%) | 0.953 | 0.958 |
+| Medium (d 7, σcolour 35) | 36.6 KB (-15%) | 0.932 | 0.952 |
+| Strong (d 9, σcolour 50) | 33.8 KB (-21%) | 0.903 | 0.944 |
+
+Unlike blur, bilateral keeps high-contrast HUD text sharp. But it smooths low-contrast coloured text (CoD's blue kill-feed names) into an unreadable smudge, makes crowds and textures look painted, and saves least where it's needed most (Tekken: -15% at strong). At best it ties with lowering the quality, which needs no extra GPU stage. **Not adopted either.**

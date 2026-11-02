@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bitset>
 #include <cstdio>
 #include <cstring>
 
 #include "driver/temperature_sensor.h"
 #include "esp_async_memcpy.h"
+#include "esp_rom_crc.h"
 #include "esp_heap_caps.h"
 #include "esp_jpeg_dec.h"
 #include "esp_jpeg_version.h"
@@ -14,11 +17,15 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 
 #include "frame_store.hpp"
+#include "lwip/sockets.h"
+#include "net_bench.hpp"
+#include "protocol.hpp"
 #include "jpeg_slice.hpp"
 
 namespace {
@@ -158,13 +165,16 @@ void worker_task(void* arg) {
 }
 
 // Starts the given cores' jobs and waits until all are done.
-// Core 1's worker is woken first: this function runs on core 0 at a lower priority than the workers, so waking
-// core 0's worker preempts it on the spot, and anything after that call only runs once core 0's decode is done.
+// The worker on the *other* core is woken first: the caller runs at a lower priority than the workers, so waking
+// the worker on its own core preempts it on the spot, and anything after that call only runs once that decode is
+// done. (The decode benchmark calls this from core 0, the stream controller from core 1.)
 void run(bool core0, bool core1) {
     const EventBits_t wanted = (core0 ? BIT(0) : 0) | (core1 ? BIT(1) : 0);
+    const bool wanted_core[2] = {core0, core1};
+    const int own = xPortGetCoreID(), other = 1 - own;
     xEventGroupClearBits(done_bits, BIT(0) | BIT(1));
-    if (core1) xTaskNotifyGive(workers[1].task);
-    if (core0) xTaskNotifyGive(workers[0].task);
+    if (wanted_core[other]) xTaskNotifyGive(workers[other].task);
+    if (wanted_core[own]) xTaskNotifyGive(workers[own].task);
     xEventGroupWaitBits(done_bits, wanted, pdTRUE, pdTRUE, portMAX_DELAY);
 }
 
@@ -619,6 +629,54 @@ void run_adaptive(const FrameStore& store, Buffers& b, int load_pct) {
 }
 }
 
+// Decoders, strip buffers, GDMA channels and one pinned decode task per core: shared by both benchmarks
+// `whole_image` also opens the whole-frame decoders (Output::Psram); the streaming path only needs the strip ones.
+bool start_decoders(bool whole_image = true) {
+    // Strip outputs: two 25.6 KB strips per core in internal, DMA-capable RAM, and one GDMA channel per core
+    for (Worker& w : workers) {
+        for (int i = 0; i < 2; i++) {
+            w.strip[i] = alloc_buffer(STRIP_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+            w.strip_free[i] = xSemaphoreCreateBinary();
+            if (!w.strip[i] || !w.strip_free[i]) {
+                std::printf("[bench] out of internal RAM for the strip buffers\n");
+                return false;
+            }
+            xSemaphoreGive(w.strip_free[i]);
+        }
+        async_memcpy_config_t dma_config = ASYNC_MEMCPY_DEFAULT_CONFIG();
+        dma_config.dma_burst_size = 32;
+        if (esp_async_memcpy_install(&dma_config, &w.dma) != ESP_OK) {
+            std::printf("[bench] can't install async memcpy (GDMA)\n");
+            return false;
+        }
+    }
+    std::printf("[bench] strip outputs: 4 x %u KB strips | internal RAM free after %u KB (largest block %u KB)\n",
+                static_cast<unsigned>(STRIP_BYTES / 1024), static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+
+    done_bits = xEventGroupCreate();
+    jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
+    config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+    for (int core = 0; core < 2; core++) {
+        workers[core].core = core;
+        jpeg_dec_config_t block_config = config;
+        block_config.block_enable = true;
+        if ((whole_image && jpeg_dec_open(&config, &workers[core].decoder) != JPEG_ERR_OK) ||
+            jpeg_dec_open(&block_config, &workers[core].block_decoder) != JPEG_ERR_OK) {
+            std::printf("[bench] jpeg_dec_open failed\n");
+            return false;
+        }
+        if (xTaskCreatePinnedToCore(worker_task, core == 0 ? "dec0" : "dec1", 8192, &workers[core], 10,
+                                    &workers[core].task, core) != pdPASS) {
+            std::printf("[bench] couldn't create decode task %d (internal RAM free %u KB)\n", core,
+                        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+            return false;
+        }
+    }
+
+    return true;
+}
+
 void decode_bench_run() {
     std::printf("\n[bench] esp_new_jpeg %s | CPU %d MHz | %dx%d -> RGB565_LE | median of %d runs%s\n",
                 esp_jpeg_get_version(), CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ, WIDTH, HEIGHT, REPS, QUICK ? " | QUICK mode" : "");
@@ -652,28 +710,6 @@ void decode_bench_run() {
         return;
     }
 
-    // Strip outputs: two 25.6 KB strips per core in internal, DMA-capable RAM, and one GDMA channel per core
-    for (Worker& w : workers) {
-        for (int i = 0; i < 2; i++) {
-            w.strip[i] = alloc_buffer(STRIP_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-            w.strip_free[i] = xSemaphoreCreateBinary();
-            if (!w.strip[i] || !w.strip_free[i]) {
-                std::printf("[bench] out of internal RAM for the strip buffers\n");
-                return;
-            }
-            xSemaphoreGive(w.strip_free[i]);
-        }
-        async_memcpy_config_t dma_config = ASYNC_MEMCPY_DEFAULT_CONFIG();
-        dma_config.dma_burst_size = 32;
-        if (esp_async_memcpy_install(&dma_config, &w.dma) != ESP_OK) {
-            std::printf("[bench] can't install async memcpy (GDMA)\n");
-            return;
-        }
-    }
-    std::printf("[bench] strip outputs: 4 x %u KB strips | internal RAM free after %u KB (largest block %u KB)\n",
-                static_cast<unsigned>(STRIP_BYTES / 1024), static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
-
     // The internal-RAM input pass (full mode only) needs a frame-sized buffer in internal RAM as well
     if (!QUICK) {
         b.internal_cap = biggest + SLICE_SLACK;
@@ -689,21 +725,7 @@ void decode_bench_run() {
         temp_sensor = nullptr; // keep going without temperatures
     }
 
-    done_bits = xEventGroupCreate();
-    jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
-    config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
-    for (int core = 0; core < 2; core++) {
-        workers[core].core = core;
-        jpeg_dec_config_t block_config = config;
-        block_config.block_enable = true;
-        if (jpeg_dec_open(&config, &workers[core].decoder) != JPEG_ERR_OK ||
-            jpeg_dec_open(&block_config, &workers[core].block_decoder) != JPEG_ERR_OK) {
-            std::printf("[bench] jpeg_dec_open failed\n");
-            return;
-        }
-        xTaskCreatePinnedToCore(worker_task, core == 0 ? "dec0" : "dec1", 8192, &workers[core], 10,
-                                &workers[core].task, core);
-    }
+    if (!start_decoders()) return;
 
     std::printf("CSV,single,mem,frame,quality,kb,version,core,us\n");
     std::printf("CSV,single_out,mem,frame,quality,kb,output,us\n");
@@ -718,4 +740,416 @@ void decode_bench_run() {
     run_adaptive(store, b, 0);
     run_adaptive(store, b, 25);
     std::printf("[bench] done\n");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Streaming benchmark: the full receive path without a display. tests/stream_replay.py sends the stored frames
+// over Wi-Fi exactly as the host would (protocol.hpp chunks + XOR parity, paced, 30 fps). Core 0 receives and
+// reassembles each frame into PSRAM and repairs single losses from parity; a controller on core 1 takes the newest
+// complete frame, checks its CRC against the original and decodes it on both cores (strips + DMA, adaptive split),
+// so core 0 decodes while it keeps receiving.
+namespace {
+constexpr size_t CHUNK = 1200;               // = host's MAX_MTU_PAYLOAD
+constexpr int MAX_CHUNKS = 255;              // total_chunks is a uint8_t
+constexpr size_t FRAME_CAP = CHUNK * MAX_CHUNKS;
+constexpr int MAX_GROUPS = (MAX_CHUNKS + FEC_GROUP_SIZE - 1) / FEC_GROUP_SIZE;
+constexpr uint8_t MSG_BENCH_PHASE = 0x7F;    // stream_replay.py only: "a new test phase starts", + name and frame CRCs
+
+struct Phase {
+    char name[24] = "";
+    uint32_t crc[8] = {}; // this phase's frames and the previous phase's (frames in flight at the switch)
+};
+
+// Three frame buffers: one being filled by the receiver, one complete and waiting, one being decoded.
+// Only the newest complete frame is kept: a waiting frame that gets replaced counts as skipped.
+struct Frames {
+    uint8_t* buf[3] = {};
+    size_t len[3] = {};
+    int filling = 0, pending = -1, decoding = -1;
+    portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+    int free_slot() const {
+        for (int i = 0; i < 3; i++) {
+            if (i != this->filling && i != this->pending && i != this->decoding) return i;
+        }
+        return -1;
+    }
+};
+
+struct StreamStats { // written by the receiver (core 0) and the controller (core 1), read once a second
+    std::atomic<uint32_t> bytes{0}, complete{0}, repaired{0}, incomplete{0}, missing{0}, skipped{0};
+    std::atomic<uint32_t> decoded{0}, crc_bad{0}, no_markers{0}, decode_us{0}, split_rows{0};
+    // Loss diagnostics: video chunks missing from incomplete frames, the longest run of consecutive missing chunks
+    // in one frame (bursts point at buffers overflowing, scattered losses at the air), the longest gap between two
+    // received packets while a frame was arriving (the receive task starved or the air stalled)
+    std::atomic<uint32_t> chunks_lost{0}, max_burst{0}, max_gap_us{0};
+};
+
+void atomic_max(std::atomic<uint32_t>& a, uint32_t v) {
+    uint32_t cur = a.load();
+    while (v > cur && !a.compare_exchange_weak(cur, v)) {}
+}
+
+Frames frames;
+StreamStats st;
+Phase phase;
+std::atomic<int> phase_id{0};
+std::atomic<bool> have_phase{false}; // false = a live host (no phase packets): no CRCs to check against
+std::atomic<bool> core1_only{false}; // set per phase by stream_replay.py --modes core1 (diagnostic)
+std::atomic<bool> rx_only{false};    // set per phase by stream_replay.py --modes rx: receive and repair, don't decode
+portMUX_TYPE phase_lock = portMUX_INITIALIZER_UNLOCKED;
+TaskHandle_t controller = nullptr;
+Buffers stream_buffers = {};
+
+// Reassembly of the frame currently arriving
+struct Assembly {
+    bool started = false, done = false;
+    uint16_t seq = 0;
+    int total = 0;
+    std::bitset<256> have;
+    uint16_t chunk_len[256] = {};
+    std::bitset<MAX_GROUPS> parity_have;
+    uint16_t parity_len[MAX_GROUPS] = {};
+    uint8_t* parity = nullptr; // MAX_GROUPS x (2 + CHUNK), PSRAM
+
+    // Rebuild the one missing chunk of `group` from its XOR parity (format: protocol.hpp)
+    void try_repair(int group, uint8_t* frame) {
+        const int first = group * FEC_GROUP_SIZE, last = std::min(first + FEC_GROUP_SIZE, this->total);
+        int missing = -1, n_missing = 0;
+        for (int i = first; i < last; i++) {
+            if (!this->have[i]) {
+                missing = i;
+                n_missing++;
+            }
+        }
+        if (n_missing != 1 || !this->parity_have[group]) return;
+        const uint8_t* p = this->parity + group * (2 + CHUNK);
+        const int width = this->parity_len[group] - 2;
+        uint16_t length = p[0] | (p[1] << 8);
+        uint8_t* out = frame + missing * CHUNK;
+        std::memcpy(out, p + 2, width);
+        for (int i = first; i < last; i++) {
+            if (i == missing) continue;
+            length ^= this->chunk_len[i];
+            const uint8_t* c = frame + i * CHUNK;
+            for (int k = 0; k < this->chunk_len[i]; k++) out[k] ^= c[k];
+        }
+        if (length > width || length > CHUNK) return; // corrupt parity: leave the frame incomplete
+        this->chunk_len[missing] = length;
+        this->have.set(missing);
+        st.repaired++;
+    }
+};
+
+void publish(size_t len) {
+    portENTER_CRITICAL(&frames.lock);
+    frames.len[frames.filling] = len;
+    const int old_pending = frames.pending;
+    if (old_pending >= 0) st.skipped++;
+    frames.pending = frames.filling;
+    frames.filling = old_pending >= 0 ? old_pending : frames.free_slot();
+    portEXIT_CRITICAL(&frames.lock);
+    st.complete++;
+    xTaskNotifyGive(controller);
+}
+
+void stream_receive_task(void*) {
+    const int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(ESP1_VID_PORT_CORE0);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (sock < 0 || bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        std::printf("[stream] socket/bind failed\n");
+        vTaskDelete(nullptr);
+    }
+    std::printf("[stream] listening on UDP %u\n", ESP1_VID_PORT_CORE0);
+    static uint8_t pkt[1600];
+    Assembly a;
+    int64_t last_rx = 0;
+    a.parity = alloc_buffer(MAX_GROUPS * (2 + CHUNK), MALLOC_CAP_SPIRAM);
+
+    while (true) {
+        const int n = recv(sock, pkt, sizeof(pkt), 0);
+        if (n < static_cast<int>(sizeof(PacketHeader))) continue;
+        PacketHeader h;
+        std::memcpy(&h, pkt, sizeof(h));
+        if (h.magic != PROTOCOL_MAGIC || sizeof(PacketHeader) + h.payload_len > static_cast<size_t>(n)) continue;
+        const uint8_t* payload = pkt + sizeof(PacketHeader);
+        st.bytes += n;
+        const int64_t now = esp_timer_get_time();
+        if (a.started && !a.done && h.sequence_id == a.seq) atomic_max(st.max_gap_us, static_cast<uint32_t>(now - last_rx));
+        last_rx = now;
+
+        if (h.msg_type == MSG_BENCH_PHASE && h.payload_len >= 24 + 16) {
+            portENTER_CRITICAL(&phase_lock);
+            if (std::strncmp(phase.name, reinterpret_cast<const char*>(payload), 24) != 0) {
+                std::memcpy(phase.crc + 4, phase.crc, 16); // keep the previous phase's CRCs for frames in flight
+                std::memcpy(phase.name, payload, 24);
+                phase.name[23] = 0;
+                std::memcpy(phase.crc, payload + 24, 16);
+                // mode byte: 1 = decode on core 1 only, 2 = don't decode
+                core1_only = h.payload_len > 24 + 16 && payload[40] == 1;
+                rx_only = h.payload_len > 24 + 16 && payload[40] == 2;
+                have_phase = true;
+                phase_id++;
+            }
+            portEXIT_CRITICAL(&phase_lock);
+            continue;
+        }
+        if (h.msg_type != MSG_VIDEO && h.msg_type != MSG_VIDEO_FEC) continue;
+
+        if (!a.started || h.sequence_id != a.seq) {
+            if (a.started) {
+                const uint16_t diff = h.sequence_id - a.seq;
+                const uint16_t back = a.seq - h.sequence_id;
+                if (diff >= 0x8000 && back <= 64) continue; // late packet of a recent older frame
+                if (diff < 0x8000) st.missing += diff - 1;   // a big jump backwards = the sender restarted: resync
+
+                if (!a.done && (a.have.any() || a.parity_have.any())) {
+                    st.incomplete++;
+                    int run = 0, longest = 0;
+                    for (int i = 0; i < a.total; i++) {
+                        run = a.have[i] ? 0 : run + 1;
+                        longest = std::max(longest, run);
+                    }
+                    st.chunks_lost += a.total - static_cast<int>(a.have.count());
+                    atomic_max(st.max_burst, longest);
+                }
+            }
+            a.started = true;
+            a.seq = h.sequence_id;
+            a.total = h.total_chunks;
+            a.have.reset();
+            a.parity_have.reset();
+            a.done = false;
+        }
+        if (a.done || a.total == 0) continue;
+
+        uint8_t* frame = frames.buf[frames.filling]; // only this task changes `filling`
+        int group;
+        if (h.msg_type == MSG_VIDEO) {
+            if (h.chunk_index >= a.total || h.payload_len > CHUNK || a.have[h.chunk_index]) continue;
+            std::memcpy(frame + h.chunk_index * CHUNK, payload, h.payload_len);
+            a.chunk_len[h.chunk_index] = h.payload_len;
+            a.have.set(h.chunk_index);
+            group = h.chunk_index / FEC_GROUP_SIZE;
+        } else {
+            if (h.chunk_index >= MAX_GROUPS || h.payload_len < 2 || h.payload_len > 2 + CHUNK) continue;
+            std::memcpy(a.parity + h.chunk_index * (2 + CHUNK), payload, h.payload_len);
+            a.parity_len[h.chunk_index] = h.payload_len;
+            a.parity_have.set(h.chunk_index);
+            group = h.chunk_index;
+        }
+        a.try_repair(group, frame);
+        if (static_cast<int>(a.have.count()) == a.total) {
+            a.done = true;
+            publish((a.total - 1) * CHUNK + a.chunk_len[a.total - 1]);
+        }
+    }
+}
+
+struct PhaseTotals {
+    char name[24] = "";
+    int seconds = 0;
+    double mbps = 0, complete = 0, decoded = 0, repaired = 0, lost = 0, skipped = 0, decode_ms = 0, rows = 0, load0 = 0, load1 = 0;
+    double chunks_lost = 0, rssi = 0;
+    uint32_t crc_bad = 0, no_markers = 0, max_burst = 0, max_gap_us = 0;
+    void print() const {
+        if (!this->seconds) return;
+        const double s = this->seconds, d = std::max(this->decoded, 1.0);
+        std::printf("[stream] PHASE %-16s %2d s | %5.1f Mbps | received %4.1f fps, decoded %4.1f fps | decode %5.1f ms, split %3.0f/%3.0f | "
+                    "repaired %4.1f chunks/s, lost %4.2f frames/s, skipped %4.2f/s | CPU core0 %4.1f%% core1 %4.1f%% | CRC bad %lu, no markers %lu\n",
+                    this->name, this->seconds, this->mbps / s, this->complete / s, this->decoded / s, this->decode_ms / d,
+                    16 * this->rows / d, HEIGHT - 16 * this->rows / d, this->repaired / s, this->lost / s, this->skipped / s,
+                    this->load0 / s, this->load1 / s, static_cast<unsigned long>(this->crc_bad), static_cast<unsigned long>(this->no_markers));
+        std::printf("[stream]       loss detail: %.1f chunks lost/s, longest burst %lu chunks, longest packet gap in a frame %.1f ms | RSSI %.0f dBm\n",
+                    this->chunks_lost / s, static_cast<unsigned long>(this->max_burst), this->max_gap_us / 1000.0, this->rssi / s);
+        std::printf("CSV,phase,%s,%d,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.3f,%.3f,%.1f,%.1f,%lu,%lu,%.2f,%lu,%.1f,%.0f\n", this->name, this->seconds,
+                    this->mbps / s, this->complete / s, this->decoded / s, this->decode_ms / d, 16 * this->rows / d, this->repaired / s,
+                    this->lost / s, this->skipped / s, this->load0 / s, this->load1 / s, static_cast<unsigned long>(this->crc_bad),
+                    static_cast<unsigned long>(this->no_markers), this->chunks_lost / s, static_cast<unsigned long>(this->max_burst),
+                    this->max_gap_us / 1000.0, this->rssi / s);
+    }
+};
+
+void stream_controller_task(void*) {
+    SplitBalancer balancer;
+    int balancer_rows = 0;
+    JpegRows index;
+    PhaseTotals totals;
+    int seen_phase = 0;
+    uint64_t idle[2] = {ulTaskGetIdleRunTimeCounterForCore(0), ulTaskGetIdleRunTimeCounterForCore(1)};
+    int64_t tick_at = esp_timer_get_time();
+
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        int slot = -1;
+        portENTER_CRITICAL(&frames.lock);
+        if (frames.pending >= 0) {
+            slot = frames.decoding = frames.pending;
+            frames.pending = -1;
+        }
+        portEXIT_CRITICAL(&frames.lock);
+
+        if (slot >= 0) {
+            const uint8_t* jpeg = frames.buf[slot];
+            const size_t len = frames.len[slot];
+            if (have_phase) { // replayed frames: check against the phase's CRCs; a live host's frames can't be checked
+                const uint32_t crc = esp_rom_crc32_le(0, jpeg, len);
+                bool known = false;
+                portENTER_CRITICAL(&phase_lock);
+                for (uint32_t c : phase.crc) known |= c == crc;
+                portEXIT_CRITICAL(&phase_lock);
+                if (!known) st.crc_bad++;
+            }
+
+            if (rx_only) {
+                // diagnostic: frames are taken and dropped, so the receive path runs alone on the same link
+            } else if (core1_only) { // diagnostic: core 0 only receives, core 1 decodes the whole frame
+                Worker& w = workers[1];
+                w.in = jpeg;
+                w.in_len = len;
+                w.out = stream_buffers.framebuffer;
+                w.output = Output::SramDma;
+                run(false, true);
+                if (w.err == JPEG_ERR_OK) {
+                    st.decoded++;
+                    st.decode_us += static_cast<uint32_t>(w.us());
+                }
+            } else if (!index.parse(jpeg, len)) {
+                st.no_markers++;
+            } else {
+                if (index.rows() != balancer_rows) {
+                    balancer.reset(index.rows());
+                    balancer_rows = index.rows();
+                }
+                const int top = balancer.split();
+                const int64_t wall = decode_split(index, top, stream_buffers);
+                if (wall > 0) {
+                    balancer.update(workers[0], workers[1]);
+                    st.decoded++;
+                    st.decode_us += static_cast<uint32_t>(wall);
+                    st.split_rows += top;
+                }
+            }
+            portENTER_CRITICAL(&frames.lock);
+            frames.decoding = -1;
+            portEXIT_CRITICAL(&frames.lock);
+        }
+
+        const int64_t now = esp_timer_get_time();
+        if (now - tick_at < 1000000) continue;
+        // Once a second: this second's numbers, added to the current phase's totals
+        float load[2];
+        for (int c = 0; c < 2; c++) {
+            const uint64_t i = ulTaskGetIdleRunTimeCounterForCore(c);
+            load[c] = 100.0f * (1.0f - std::min(1.0f, static_cast<float>(i - idle[c]) / static_cast<float>(now - tick_at)));
+            idle[c] = i;
+        }
+        tick_at = now;
+        const uint32_t bytes = st.bytes.exchange(0), complete = st.complete.exchange(0), decoded = st.decoded.exchange(0);
+        const uint32_t repaired = st.repaired.exchange(0), lost = st.incomplete.exchange(0) + st.missing.exchange(0);
+        const uint32_t skipped = st.skipped.exchange(0), dus = st.decode_us.exchange(0), rows = st.split_rows.exchange(0);
+        const uint32_t crc_bad = st.crc_bad.exchange(0), no_markers = st.no_markers.exchange(0);
+        const uint32_t chunks_lost = st.chunks_lost.exchange(0), burst = st.max_burst.exchange(0), gap_us = st.max_gap_us.exchange(0);
+        const int rssi = net_rssi();
+
+        if (phase_id != seen_phase) { // a new phase started: close the previous one
+            totals.print();
+            totals = PhaseTotals{};
+            portENTER_CRITICAL(&phase_lock);
+            std::memcpy(totals.name, phase.name, sizeof(totals.name));
+            portEXIT_CRITICAL(&phase_lock);
+            seen_phase = phase_id;
+        }
+        if (!have_phase && !totals.name[0]) std::strcpy(totals.name, "live");
+        if (!bytes) {
+            if (totals.seconds) { // sender went quiet
+                totals.print();
+                totals = PhaseTotals{};
+            }
+            continue;
+        }
+        std::printf("[stream] %-16s %5.1f Mbps | rx %2lu fps, decoded %2lu fps, %5.1f ms, split %3lu | repaired %2lu, lost %lu, skipped %lu | "
+                    "CPU %4.1f%% / %4.1f%% | chunks lost %lu, burst %lu, gap %.1f ms | %d dBm%s\n",
+                    totals.name, bytes * 8 / 1e6, static_cast<unsigned long>(complete), static_cast<unsigned long>(decoded),
+                    decoded ? dus / 1000.0 / decoded : 0.0, decoded ? static_cast<unsigned long>(16 * rows / decoded) : 0ul,
+                    static_cast<unsigned long>(repaired), static_cast<unsigned long>(lost), static_cast<unsigned long>(skipped),
+                    load[0], load[1], static_cast<unsigned long>(chunks_lost), static_cast<unsigned long>(burst), gap_us / 1000.0, rssi,
+                    crc_bad || no_markers ? " | CRC/MARKER ERRORS" : "");
+        totals.seconds++;
+        totals.mbps += bytes * 8 / 1e6;
+        totals.complete += complete;
+        totals.decoded += decoded;
+        totals.repaired += repaired;
+        totals.lost += lost;
+        totals.skipped += skipped;
+        totals.decode_ms += dus / 1000.0;
+        totals.rows += rows;
+        totals.load0 += load[0];
+        totals.load1 += load[1];
+        totals.crc_bad += crc_bad;
+        totals.no_markers += no_markers;
+        totals.chunks_lost += chunks_lost;
+        totals.max_burst = std::max(totals.max_burst, burst);
+        totals.max_gap_us = std::max(totals.max_gap_us, gap_us);
+        totals.rssi += rssi;
+    }
+}
+}
+
+// Decodes one stored frame (2 cores, 50/50, strips + DMA) a few times and prints the median: a fixed reference
+// to compare the streaming build against the decode benchmark, and Wi-Fi on vs. off
+namespace {
+void calibrate(const char* when) {
+    FrameStore store;
+    if (!store.open()) return;
+    for (const BenchFrame& f : store.frames()) {
+        if (std::strcmp(f.name, "darksouls3/q60/frame_1") != 0 && std::strcmp(f.name, "tekken8/q60/frame_1") != 0) continue;
+        uint8_t* jpeg = frames.buf[0]; // free at this point
+        JpegRows index;
+        if (!store.read(f.rst_off, f.rst_len, jpeg) || !index.parse(jpeg, f.rst_len)) continue;
+        std::array<int64_t, 5> t{}, c0{}, c1{};
+        for (size_t r = 0; r < t.size(); r++) {
+            t[r] = decode_split(index, index.rows() / 2, stream_buffers);
+            c0[r] = workers[0].us();
+            c1[r] = workers[1].us();
+        }
+        std::sort(t.begin(), t.end());
+        std::printf("[stream] calibration (%s): %s 50/50 strips+DMA %.1f ms (core0 %.1f, core1 %.1f ms, last run)\n", when,
+                    f.name, t[2] / 1000.0, c0[4] / 1000.0, c1[4] / 1000.0);
+    }
+}
+}
+
+void stream_bench_run() {
+    std::printf("\n[stream] receive + repair + decode benchmark | decoder code in %s | D-cache %d KB\n",
+                esp_ptr_in_iram(reinterpret_cast<const void*>(&jpeg_dec_process)) ? "IRAM" : "flash",
+                CONFIG_ESP32S3_DATA_CACHE_SIZE / 1024);
+    Buffers& b = stream_buffers;
+    b.slices = alloc_buffer(2 * JPEG_CAP, MALLOC_CAP_SPIRAM);
+    b.framebuffer = alloc_buffer(FRAME_BYTES, MALLOC_CAP_SPIRAM);
+    for (auto& f : frames.buf) f = alloc_buffer(FRAME_CAP, MALLOC_CAP_SPIRAM);
+    if (!b.slices || !b.framebuffer || !frames.buf[0] || !frames.buf[1] || !frames.buf[2]) {
+        std::printf("[stream] out of PSRAM\n");
+        return;
+    }
+    std::printf("[stream] internal RAM free %u KB (largest block %u KB) at start\n",
+                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+    if (!start_decoders(false)) return;
+    calibrate("Wi-Fi off");
+    if (!net_connect_wifi()) return;
+    std::printf("[stream] internal RAM free %u KB (largest block %u KB) with decoders and Wi-Fi\n",
+                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+    calibrate("Wi-Fi up, idle");
+    std::printf("CSV,phase,name,seconds,mbps,rx_fps,decoded_fps,decode_ms,split_top_px,repaired_per_s,lost_per_s,skipped_per_s,core0_load,core1_load,crc_bad,"
+                "no_markers,chunks_lost_per_s,max_burst_chunks,max_gap_ms,rssi\n");
+    // Controller on core 1 below the decoders (10); receiver on core 0 above them, so receiving preempts decoding.
+    // Their stacks go in PSRAM: internal RAM is nearly all used by Wi-Fi, the decoders and the strips
+    if (xTaskCreatePinnedToCoreWithCaps(stream_controller_task, "stream_ctl", 8192, nullptr, 5, &controller, 1, MALLOC_CAP_SPIRAM) != pdPASS ||
+        xTaskCreatePinnedToCoreWithCaps(stream_receive_task, "stream_rx", 6144, nullptr, 12, nullptr, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+        std::printf("[stream] couldn't create the receive/controller tasks\n");
+    }
 }

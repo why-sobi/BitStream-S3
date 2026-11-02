@@ -9,3 +9,4 @@ build/
 /firmware/managed_components/
 /firmware/build-*/
 /firmware/bench/frames.bin
+/firmware/bench/configs/*.local.defaults
