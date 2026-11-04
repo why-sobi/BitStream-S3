@@ -19,13 +19,14 @@ Back to the [README](../README.md).
 
 **Open problems:**
 - ~~Frames lost in bursts above ~8-9 Mbps while decoding~~ **not reproduced** (2026-11-02 evening): on two hotspots, the same PSRAM-buffer build lost no chunk in replayed decode/receive-only A/B phases up to 12.7 Mbps or in ~17 minutes of live gameplay streaming. Most likely the hotspot link at the time. Unverified above ~13 Mbps: a Wi-Fi PC on a hotspot can't send faster.
-- **Decoding is now the limit:** rate control holds heavy games at ~50 KB/frame, which decodes in ~31-32 ms under receive load, so the ESP shows 26-28 of 30 fps (about 1 frame/s skipped).
+- **Decoding is now the limit:** rate control holds heavy games at ~50 KB/frame on the wire (~44 KB JPEG), which decodes in ~31-32 ms under receive load, so the ESP shows 26-28 of 30 fps (about 1 frame/s skipped).
 - **Internal RAM is tight with the decoder in IRAM** (14 KB left). With the decoder's code in flash (costs 0.3-1.6 ms per frame now) and Wi-Fi buffers internal, 95 KB stays free.
 
 **Known limitations:**
 - `total_chunks` is 8-bit: a frame can't exceed 255 chunks (~300 KB). Fine at 800x480.
 - Over Tailscale the connection fell back to a relay (~130 ms round trip). Only direct or LAN connections are realistic.
-- **The host sends 26-28 fps, not 30, with the PC on Wi-Fi:** its send blocks for up to ~300 ms when the uplink pushes back, and the main loop never makes up a missed tick ([details](benchmarks_host.md#host-loop-over-a-real-wi-fi-uplink-2026-11-02)).
+- ~~The host sends 26-28 fps, not 30, with the PC on Wi-Fi~~ fixed: sender thread + fixed tick grid + frame spacing; the loop holds 30.5 steps/s and only long uplink stalls still cost frames ([details](benchmarks_host.md#host-loop-over-a-real-wi-fi-uplink-2026-11-02)).
+- **The test PC's Wi-Fi uploads only ~12-17 Mbps** (Intel AC 3165), on the hotspot and on campus Wi-Fi alike, even to the gateway alone; benchmarks above ~10 Mbps need the PC on Ethernet ([campus run](benchmarks_esp32s3.md#campus-wi-fi-live-host-at-8-mbps-2026-11-04)).
 
 ## Decisions
 
@@ -40,10 +41,10 @@ Back to the [README](../README.md).
 
 ## What needs testing next
 1. **Above 13.5 Mbps on a router with the PC on Ethernet:** the raw UDP ceiling, then the stream at 15-20 Mbps, to confirm reception holds where a hotspot can't go. Adopt "decoder in flash, Wi-Fi buffers internal" for the RAM headroom (no reception difference seen).
-2. **Faster decoding on the ESP:** at ~50 KB per frame decoding takes ~31-32 ms under receive load, just over the 33 ms budget, and it, not the network, now limits heavy games to 26-28 fps. Ideas to measure: where the time goes per stage (Huffman vs. IDCT vs. colour conversion), whether the output format/strip size can shave the fixed part, a rate-control frame budget (~45 KB) as the fallback.
-3. **Host loop:** a fixed tick grid and a separate send thread, so uplink stalls don't cost frames.
+2. **Faster decoding on the ESP:** at ~44 KB of JPEG per frame decoding takes ~31-32 ms under receive load, just over the 33 ms budget, and it, not the network, now limits heavy games to 26-28 fps. First step built: a JPEG size cap on the host (`--max-frame-kb`). Measured on the ESP ([results](benchmarks_esp32s3.md#frame-size-cap-on-the-esp-2026-11-05)): 44 KB halves skips on single-player games (1.77 to 0.81/s, ~29 of 30 fps) for 3 quality points; 36 KB adds little more for another 10. Then: where the time goes per stage (Huffman vs. IDCT vs. colour conversion), and whether the output format/strip size can shave the fixed part.
+3. ~~**Host loop:** a fixed tick grid and a separate send thread~~ done, plus frame spacing ([results](benchmarks_host.md#host-loop-over-a-real-wi-fi-uplink-2026-11-02)); still to repeat on a stall-heavy uplink.
 4. **Receiver feedback to the host:** loss and frame-time reports so rate control can back off before the link collapses (it collapses above ~20 Mbps on the hotspot) or the ESP falls behind.
-5. **Host:** ~~restart markers for Quick Sync~~ done (one per MCU row, checked on the first frame); still to do: `nvjpegEncoderParamsSetRestartInterval` + output check for nvJPEG, resync on a sequence restart in `ports.py`, and a frame-size budget from the ESP's decode speed (~45 KB) so rate control trades quality for full 30 fps.
+5. **Host:** ~~restart markers for Quick Sync~~ done (one per MCU row, checked on the first frame); still to do: `nvjpegEncoderParamsSetRestartInterval` + output check for nvJPEG, resync on a sequence restart in `ports.py`. ~~Frame-size budget~~ built (`--max-frame-kb`); 44 KB for the ESP32-S3 (measured, item 2).
 6. **A better network:** a router with the PC on Ethernet, then 40 MHz; then **real games** instead of gameplay videos.
 7. **Display:** the ILI9341 first, then the real panel, within the RAM that's left.
 

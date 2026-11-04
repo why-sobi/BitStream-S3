@@ -147,13 +147,91 @@ void BitStreamHost::setup_payload() {
     }
 }
 
-size_t BitStreamHost::send_payload() {
-    if (this->jpeg_frame.empty()) return 0;
+BitStreamHost::~BitStreamHost() {
+    {
+        std::lock_guard lock(this->send_mutex);
+        this->stopping = true;
+    }
+    this->send_cv.notify_one();
+    if (this->sender.joinable()) this->sender.join();
+}
+
+size_t BitStreamHost::wire_size(size_t jpeg_bytes) const {
+    // + an 8-byte header per chunk, + one parity packet (header + 2 + up to a full chunk) per FEC group
+    size_t chunks = (jpeg_bytes + MAX_MTU_PAYLOAD - 1) / MAX_MTU_PAYLOAD;
+    size_t groups = this->fec_enabled ? (chunks + FEC_GROUP_SIZE - 1) / FEC_GROUP_SIZE : 0;
+    return jpeg_bytes + chunks * sizeof(PacketHeader) + groups * (sizeof(PacketHeader) + FecParity::MAX_PAYLOAD);
+}
+
+void BitStreamHost::hand_off(std::span<const uint8_t> jpeg) {
+    size_t wire = this->wire_size(jpeg.size());
+    {
+        std::lock_guard lock(this->send_mutex);
+        if (this->has_pending) { // the sender is still stuck on an older frame: the newest wins
+            this->stats.superseded++;
+            this->rate.credit += static_cast<double>(this->pending_wire); // never sent, so give its budget back
+        }
+        this->pending_jpeg.assign(jpeg.begin(), jpeg.end()); // jpeg_frame is only valid until the next encode
+        this->pending_wire = wire;
+        this->has_pending = true;
+    }
+    this->send_cv.notify_one();
+    this->rate.credit -= static_cast<double>(wire); // parity counts towards the bitrate too
+
+    if (!this->sender.joinable()) this->sender = std::thread(&BitStreamHost::send_loop, this);
+}
+
+void BitStreamHost::send_loop() {
+    using clock = std::chrono::steady_clock;
+    std::unique_lock lock(this->send_mutex);
+    clock::time_point last_start{};
+    while (true) {
+        this->send_cv.wait(lock, [this] { return this->has_pending || this->stopping; });
+        if (this->stopping) return;
+
+        // After a stall the waiting frame would follow the late one back to back, and a receiver still decoding
+        // the first drops one of them. Keep frame starts apart; a newer frame may replace the waiting one meanwhile.
+        auto earliest = last_start + this->frame_spacing;
+        if (clock::now() < earliest) {
+            lock.unlock();
+            std::this_thread::sleep_until(earliest);
+            lock.lock();
+            if (this->stopping) return;
+        }
+        last_start = clock::now();
+
+        std::swap(this->sending_jpeg, this->pending_jpeg); // both buffers keep their capacity, no allocation per frame
+        this->has_pending = false;
+        lock.unlock();
+
+        auto t0 = clock::now();
+        size_t wire = this->send_payload(this->sending_jpeg);
+        double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+
+        lock.lock();
+        this->sent.frames++;
+        this->sent.bytes += wire;
+        this->sent.time.add(ms);
+    }
+}
+
+HostStats BitStreamHost::take_stats() {
+    HostStats out = std::exchange(this->stats, {});
+    std::lock_guard lock(this->send_mutex);
+    SendCounters s = std::exchange(this->sent, {});
+    out.frames_sent = s.frames;
+    out.bytes_sent = s.bytes;
+    out.send = s.time;
+    return out;
+}
+
+size_t BitStreamHost::send_payload(std::span<const uint8_t> jpeg) {
+    if (jpeg.empty()) return 0;
 
     this->frame_sequence_id++;
 
-    const uint8_t* payload_data = this->jpeg_frame.data();
-    size_t total_bytes = this->jpeg_frame.size();
+    const uint8_t* payload_data = jpeg.data();
+    size_t total_bytes = jpeg.size();
 
     size_t sent = 0;
     size_t wire_bytes = 0; // everything put on the network: headers, chunks and parity
@@ -225,9 +303,10 @@ size_t BitStreamHost::send_payload() {
     return wire_bytes;
 }
 
-void BitStreamHost::set_rate_control(double target_mbps, int fps_cap, uint8_t min_quality) {
+void BitStreamHost::set_rate_control(double target_mbps, int fps_cap, uint8_t min_quality, double max_frame_kb) {
     this->rate.target_bytes_per_sec = target_mbps > 0.0 ? target_mbps * 1'000'000.0 / 8.0 : 0.0;
     this->rate.frame_budget = this->rate.target_bytes_per_sec / (std::max)(fps_cap, 1);
+    this->rate.max_jpeg_bytes = max_frame_kb > 0.0 ? max_frame_kb * 1024.0 : 0.0;
     this->rate.min_quality = (std::min)(min_quality, this->rate.max_quality);
     this->rate.credit = 2.0 * this->rate.frame_budget;
     this->rate.last_refill = {};
@@ -244,16 +323,16 @@ void BitStreamHost::refill_credit(std::chrono::steady_clock::time_point now) {
 }
 
 void BitStreamHost::adapt_quality(size_t frame_bytes) {
-    if (!this->rate.enabled()) return;
+    if (!this->rate.adapts()) return;
 
-    // The budget covers everything on the wire, so judge the frame by its wire size, not just the JPEG:
-    // + an 8-byte header per chunk, + one parity packet (header + 2 + up to a full chunk) per FEC group
-    size_t chunks = (frame_bytes + MAX_MTU_PAYLOAD - 1) / MAX_MTU_PAYLOAD;
-    size_t groups = this->fec_enabled ? (chunks + FEC_GROUP_SIZE - 1) / FEC_GROUP_SIZE : 0;
-    size_t wire_bytes = frame_bytes + chunks * sizeof(PacketHeader) + groups * (sizeof(PacketHeader) + FecParity::MAX_PAYLOAD);
+    // The budget covers everything on the wire, so judge the frame by its wire size, not just the JPEG
+    size_t wire_bytes = this->wire_size(frame_bytes);
 
+    // Judged against the tighter budget: the bitrate's (wire bytes) or the receiver's frame-size cap (JPEG bytes).
     // Drop fast when over budget (bigger overshoot, bigger step), recover one step at a time so it doesn't oscillate
-    double ratio = static_cast<double>(wire_bytes) / this->rate.frame_budget;
+    double ratio = 0.0;
+    if (this->rate.enabled()) ratio = static_cast<double>(wire_bytes) / this->rate.frame_budget;
+    if (this->rate.max_jpeg_bytes > 0.0) ratio = (std::max)(ratio, static_cast<double>(frame_bytes) / this->rate.max_jpeg_bytes);
     int quality = this->rate.quality;
     if (ratio > 1.0)       quality -= std::clamp(static_cast<int>((ratio - 1.0) * 20.0) + 1, 1, 10);
     else if (ratio < 0.85) quality += 1;
@@ -291,52 +370,46 @@ void BitStreamHost::step() {
             this->stats.add_quality(this->rate.quality);
             this->frame_pending = false;
             encoded = true;
+            this->stats.jpeg_bytes += this->jpeg_frame.size();
+            this->stats.frames_encoded++;
             this->adapt_quality(this->jpeg_frame.size()); // applies from the next frame
         } else {
             this->stats.throttled++;
         }
     } else {
-        refresh = budget_ok && t1 - this->last_send_time >= STATIC_REFRESH_INTERVAL;
+        refresh = budget_ok && t1 - this->last_handoff_time >= STATIC_REFRESH_INTERVAL;
     }
 
-    size_t sent_bytes = 0;
-    if (encoded || refresh) {
-        auto t2 = clock::now();
-        sent_bytes = this->send_payload();
-        auto t3 = clock::now();
-        if (sent_bytes > 0) {
-            this->last_send_time = t3;
-            this->stats.send.add(ms(t3 - t2));
-        }
+    // The sender thread paces it out; send time, frames and bytes sent are counted there (see take_stats)
+    if ((encoded || refresh) && !this->jpeg_frame.empty()) {
+        this->hand_off(this->jpeg_frame);
+        this->last_handoff_time = clock::now();
+        if (refresh) this->stats.refreshes++;
     }
 
     this->network.poll();
-
-    if (sent_bytes > 0) {
-        if (refresh) this->stats.refreshes++;
-        this->stats.frames_sent++;
-        this->stats.bytes_sent += sent_bytes;
-        this->rate.credit -= static_cast<double>(sent_bytes); // parity counts towards the bitrate too
-    }
 }
 
 std::string HostStats::format(double elapsed_sec) const {
     double avg_kb = this->frames_sent ? (this->bytes_sent / 1024.0) / this->frames_sent : 0.0;
+    double jpeg_kb = this->frames_encoded ? (this->jpeg_bytes / 1024.0) / this->frames_encoded : 0.0;
     auto timing = [](const Timing& t) { return std::format("{:5.2f}/{:5.2f}", t.avg_ms(), t.max_ms); };
     std::string quality = this->encode.count
         ? std::format("Q{:>3} ({:>2}-{:<3})", this->quality_sum / this->encode.count, this->quality_min, this->quality_max)
         : std::string("Q  - (  -   )");
 
     // Timings are averaged over the steps that actually did that stage (encode/send are skipped on a static screen)
-    // e.g. [Host] 30.0 fps |  11.98 Mbps |  49.9 KB/frame | Q 52 (47-58 ) | new 60/60 +0 refresh, 30 throttled | ms avg/max  capture ...
+    // KB/frame is what went on the wire (JPEG + headers + parity), JPEG what the receiver decodes
+    // e.g. [Host] 30.0 fps |  11.98 Mbps |  49.9 KB/frame (JPEG  44.0) | Q 52 (47-58 ) | new 60/60 +0 refresh, 30 throttled | ms avg/max  capture ... | 0 superseded
     return std::format(
-        "[Host] {:4.1f} fps | {:6.2f} Mbps | {:5.1f} KB/frame | {} | new {:>2}/{:<2} +{} refresh, {} throttled | ms avg/max  capture {}  encode {}  send {}",
+        "[Host] {:4.1f} fps | {:6.2f} Mbps | {:5.1f} KB/frame (JPEG {:5.1f}) | {} | new {:>2}/{:<2} +{} refresh, {} throttled | ms avg/max  capture {}  encode {}  send {} | {} superseded",
         this->frames_sent / elapsed_sec,
         (this->bytes_sent * 8.0) / (elapsed_sec * 1'000'000.0),
-        avg_kb,
+        avg_kb, jpeg_kb,
         quality,
         this->new_captures, this->steps, this->refreshes, this->throttled,
-        timing(this->capture), timing(this->encode), timing(this->send)
+        timing(this->capture), timing(this->encode), timing(this->send),
+        this->superseded
     );
 }
 

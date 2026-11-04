@@ -38,10 +38,11 @@ build/host/BitStreamer-S3-Host.exe -f 30
 | `-b, --bitrate` | `13.5` | Target Mbps including FEC; `0` = fixed quality |
 | `-max-q, --max-quality` | `70` | Quality ceiling (the fixed quality when `-b 0`) |
 | `-min-q, --min-quality` | `30` | Quality floor; below it FPS drops instead |
+| `-fkb, --max-frame-kb` | `0` | JPEG size cap for the receiver's decoder (`0` = off). Quality follows whichever budget is tighter, bitrate or frame size; at the floor, frames go out over the cap rather than being held back |
 | `--no-pace` | | Send each frame as one burst (for comparison) |
 | `--no-fec` | | Don't send parity packets (for comparison) |
 
-The host prints one line per second: FPS, Mbps, KB/frame, quality range, new vs. re-sent frames, throttling, and average/max time for capture, encode and send.
+The host prints one line per second: FPS, Mbps, KB/frame on the wire (JPEG size in brackets), quality range, new vs. re-sent frames, throttling, and average/max time for capture, encode and send.
 
 ## Libraries and APIs
 

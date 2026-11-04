@@ -21,6 +21,7 @@ void print_usage(const char* prog_name) {
               << "  -max-q, --max-quality <int>    JPEG quality 1-100, the ceiling when rate control is on (default: 70)\n"
               << "  -min-q, --min-quality <int>    Rate control quality floor, below it FPS drops instead (default: 30)\n"
               << "  -b, --bitrate <Mbps>           Target bitrate incl. FEC parity, 0 = off / fixed quality (default: 13.5)\n"
+              << "  -fkb, --max-frame-kb <KB>      JPEG size cap for the receiver's decoder, 0 = off (default: 0; ESP32-S3: 44)\n"
               << "  -f, --fps <int>                Target FPS cap (default: 60)\n"
               << "  --no-pace                      Send each frame as one burst instead of pacing its packets\n"
               << "  --no-fec                       Don't send XOR parity packets (saves ~12% bandwidth, loses loss recovery)\n"
@@ -40,6 +41,7 @@ int main(int argc, char* argv[]) {
     bool fec = true;
     double bitrate_mbps = 13.5; // ~12 Mbps of video + ~12% FEC parity, leaves the ESP32-S3 time to decode
     int min_quality = 30;
+    double max_frame_kb = 0.0; // decode time grows with JPEG size, so a slow receiver needs a cap besides the bitrate
 
     // 2. Simple Command-Line Argument Parser
     for (int i = 1; i < argc; ++i) {
@@ -58,6 +60,8 @@ int main(int argc, char* argv[]) {
             target_fps = std::stoi(argv[++i]);
         } else if ((arg == "-b" || arg == "--bitrate") && i + 1 < argc) {
             bitrate_mbps = std::stod(argv[++i]);
+        } else if ((arg == "-fkb" || arg == "--max-frame-kb") && i + 1 < argc) {
+            max_frame_kb = std::stod(argv[++i]);
         } else if (arg == "--no-pace") {
             pace = false;
         } else if (arg == "--no-fec") {
@@ -73,8 +77,9 @@ int main(int argc, char* argv[]) {
               << " - Target IP Address : " << ip << "\n"
               << " - Resolution        : " << width << "x" << height << "\n"
               << " - Target FPS        : " << target_fps << "\n"
-              << " - JPEG Quality      : " << (bitrate_mbps > 0 ? std::to_string(min_quality) + "-" : "") << quality << "\n"
+              << " - JPEG Quality      : " << (bitrate_mbps > 0 || max_frame_kb > 0 ? std::to_string(min_quality) + "-" : "") << quality << "\n"
               << " - Target Bitrate    : " << (bitrate_mbps > 0 ? std::format("{:g} Mbps", bitrate_mbps) : "off (fixed quality)") << "\n"
+              << " - Max Frame Size    : " << (max_frame_kb > 0 ? std::format("{:g} KB JPEG", max_frame_kb) : "off") << "\n"
               << " - Packet Pacing     : " << (pace ? "on (half frame interval)" : "off (burst)") << "\n"
               << " - FEC Parity        : " << (fec ? std::format("on (1 per {} chunks)", FEC_GROUP_SIZE) : "off") << "\n"
               << "========================================\n";
@@ -98,19 +103,20 @@ int main(int argc, char* argv[]) {
         HOST_INPUT_PORT
     );
 
-    host.set_rate_control(bitrate_mbps, target_fps, static_cast<uint8_t>(min_quality));
+    host.set_rate_control(bitrate_mbps, target_fps, static_cast<uint8_t>(min_quality), max_frame_kb);
     host.set_fec(fec);
 
     // Spread each frame's packets over half the frame interval; the other half is left for capture + encode
     host.set_pacing_window(pace ? frame_duration / 2 : std::chrono::microseconds(0));
+    // ESP32-S3: ~25 ms decode per frame, so two frames closer than that cost one of them
+    host.set_frame_spacing(pace ? frame_duration * 9 / 10 : std::chrono::microseconds(0));
 
     std::cout << "[BitStreamHost] Starting streaming loop...\n";
 
     auto stats_start = std::chrono::high_resolution_clock::now();
+    auto target_time = stats_start; // ticks sit on a fixed grid, so a short overrun is made up on the next tick
 
     while (true) {
-        auto frame_start = std::chrono::high_resolution_clock::now();
-
         host.step();
 
         // Print streaming stats once per second
@@ -123,7 +129,9 @@ int main(int argc, char* argv[]) {
 
         // 3. High-Precision Frame Pacing Engine (Sleep + Spin-Wait)
         auto frame_end = std::chrono::high_resolution_clock::now();
-        auto target_time = frame_start + frame_duration;
+        target_time += frame_duration;
+        // More than a tick behind (a hitch): resync instead of firing a burst of ticks to catch up
+        if (frame_end - target_time > frame_duration) target_time = frame_end;
 
         if (target_time > frame_end) {
             auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(target_time - frame_end);

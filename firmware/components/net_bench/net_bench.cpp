@@ -60,6 +60,9 @@ bool connect_wifi() {
     wifi_config_t cfg = {};
     std::strncpy(reinterpret_cast<char*>(cfg.sta.ssid), CONFIG_BENCH_WIFI_SSID, sizeof(cfg.sta.ssid));
     std::strncpy(reinterpret_cast<char*>(cfg.sta.password), CONFIG_BENCH_WIFI_PASSWORD, sizeof(cfg.sta.password));
+    // Scan every channel and join the strongest AP: on a multi-AP network the default joins the first one heard
+    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_set_config(WIFI_IF_STA, &cfg);
     esp_wifi_start();

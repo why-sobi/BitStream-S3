@@ -107,9 +107,9 @@ Two phone hotspots this time (Infinix SMART 5 on channel 6, then TECNO CAMON 15 
 
 **Replay, decode vs. receive-only back to back** (`stream_replay.py --modes decode,rx`, Q60, 15 s each): **0 lost chunks and 0 repairs in every phase, decoding or not, on both hotspots**, up to 12.7 Mbps (CoD/Tekken held at the cap). The same build lost 9-12 frames/s on CoD/Tekken in the first test.
 
-**Live host, real gameplay:** `BitStreamer-S3-Host` (Quick Sync, now with a restart marker per MCU row, 29 per frame) captured a 1366x768 screen playing YouTube gameplay clips fullscreen (75 s each, 1080p60 sources pre-scaled to 1366x768 at 30 fps), and streamed at 30 fps with rate control (13.5 Mbps cap, Q30-70). The ESP decoded live frames (no CRC check possible; restart markers present in all).
+**Live host, real gameplay:** `BitStreamer-S3-Host` (Quick Sync, now with a restart marker per MCU row, 29 per frame) captured a 1366x768 screen playing YouTube gameplay clips fullscreen (75 s each, 1080p60 sources pre-scaled to 1366x768 at 30 fps), and streamed at 30 fps with rate control (13.5 Mbps cap, Q30-70). The ESP decoded live frames (no CRC check possible; restart markers present in all). KB/frame is wire size: JPEG + packet headers + parity, about 1.135x the JPEG, so 50 KB on the wire is ~44 KB of JPEG.
 
-| Clip | Host fps | Mbps | KB/frame | Quality avg (range) | ESP decoded fps | Decode | Skipped (ESP too slow) | Lost frames / chunks |
+| Clip | Host fps | Mbps | KB/frame (wire) | Quality avg (range) | ESP decoded fps | Decode | Skipped (ESP too slow) | Lost frames / chunks |
 |---|---|---|---|---|---|---|---|---|
 | Forza Horizon 5 (driving) | 27.0 | 9.4 | 43.0 | 69 (52-70) | 26.9 | 28.8 ms | 0.5/s | **0 / 0** |
 | CoD BO6 (multiplayer) | 27.4 | 11.1 | 49.6 | 54 (35-70) | 27.0 | 31.3 ms | 0.8/s | **0 / 0** |
@@ -122,9 +122,54 @@ Two phone hotspots this time (Infinix SMART 5 on channel 6, then TECNO CAMON 15 
 A first run with the clips played at their source 1080p60 (the player only managed 28-35 fps) gave the same: 0 lost, 0 repaired over 8.5 minutes. In ~17 minutes of live streaming, no chunk was lost and FEC never had to repair anything.
 
 - **The ~10 Mbps reception problem did not reproduce**, not on replayed frames, not live, and decoding made no difference to reception (interleaved A/B). So the earlier losses most likely came from the hotspot link at the time (RSSI then -53 to -58 dBm on channel 1, and its uplink was seen degrading mid-test), not from the ESP decoding or PSRAM buffers. Not proven for rates above ~12.7 Mbps: this network can't carry more from a Wi-Fi PC.
-- **The limit is now decoding, not the network.** Rate control holds heavy games at ~50 KB/frame, where decoding takes ~31-32 ms with the receive load, so the ESP skips 1 frame/s or so (26-28 of 30 fps). Tekken's water and foliage push quality down to 30-47 to stay within the bitrate.
+- **The limit is now decoding, not the network.** Rate control holds heavy games at ~50 KB/frame on the wire (~44 KB JPEG), where decoding takes ~31-32 ms with the receive load, so the ESP skips 1 frame/s or so (26-28 of 30 fps). Tekken's water and foliage push quality down to 30-47 to stay within the bitrate.
 - **The host sent 26-28 fps, not 30,** for two reasons, both on the PC side (see [host benchmarks](benchmarks_host.md#host-loop-over-a-real-wi-fi-uplink-2026-11-02)): its send call stalls for up to ~300 ms when the PC's Wi-Fi uplink pushes back, and the main loop never makes up a missed tick (27.7-30.0 loop steps/s); and with the clips at 30 fps, about 1 tick a second found no new screen content, because player and capture run on unsynchronised 30 Hz clocks. Played at 60 fps (Cyberpunk, Hollow Knight, 45 s each) every tick but ~0.2/s saw a new frame, so the second cause is a test artifact; real games render at 60+ fps.
 - **Packet gaps inside a frame reached 100-180 ms** without any loss: sender-side stalls (the PC's Wi-Fi uplink or the host), absorbed by the receive buffers.
+
+### Campus Wi-Fi, live host at 8 Mbps (2026-11-04)
+Open university network (many dual-band APs; the ESP joined a 2.4 GHz AP at -47 to -51 dBm, the PC a 5 GHz one). PC to ESP works (no client isolation), but **the PC's Wi-Fi upload tops out at ~12-17 Mbps even with a 433 Mbps link and even to the gateway alone** (Ookla agrees, ~13 Mbps), the same ceiling as on the hotspot: the PC's Intel AC 3165 (or its driver, 19.51.33.1 of 2020) is the limit, not the network or the ESP. In replay at 13.5 Mbps the PC sent only 5-11 Mbps in bursts (gaps of 115-155 ms), with 0 frames lost.
+
+One live pass over the single-player clips (60 s each, 1366x768 at 30 fps) at **8 Mbps, 40 KB frame cap, Q20-70**:
+
+| Clip | Host fps | Mbps | JPEG KB | Quality avg (range) | ESP decoded fps | Decode | Skipped | Lost / repaired chunks |
+|---|---|---|---|---|---|---|---|---|
+| Forza Horizon 5 | 22.0 | 5.3 | 25.9 | 36 (25-66) | 21.6 | 24.9 ms | 0.9/s | 0 / 12 |
+| Elden Ring | 21.6 | 5.2 | 25.9 | 44 (23-70) | 21.2 | 25.1 ms | 1.1/s | 0 / 0 |
+| Cyberpunk 2077 | 22.4 | 4.8 | 23.0 | 66 (41-70) | 21.9 | 23.8 ms | 1.3/s | 0 / 0 |
+| God of War | 21.1 | 5.0 | 25.4 | 52 (27-70) | 20.3 | 24.7 ms | 1.4/s | 0 / 1 |
+| The Last of Us Part II | 27.4 | 6.7 | 26.1 | 40 (30-70) | 26.0 | 25.0 ms | 2.1/s | 0 / 0 |
+| NFS Heat | 26.7 | 6.6 | 26.2 | 25 (20-42) | 26.3 | 24.9 ms | 1.1/s | 0 / 0 |
+| Tekken 8 | 24.2 | 7.4 | 32.5 | 20 (20-25) | 23.4 | 27.5 ms | 1.4/s | 0 / 1 |
+
+- **No frame lost; the ESP decoded 95% of what arrived** (23.8 received, 22.6 decoded fps on average) at 24-27.5 ms per frame, well inside the 33 ms budget.
+- **The 5% skipped is bunching, not decode speed:** the host's send averaged 19-35 ms (17 expected) with stalls up to 530 ms, so after a stall frames arrive back to back and the ESP keeps only the newest. A fixed tick grid and a send thread on the host (status, next steps) would spread them out again.
+- **The host sent only 21-27 fps at 5-7 Mbps**, under the 8 Mbps cap: the PC's uplink was worse than in the morning test (63% signal).
+- **The 40 KB cap never engaged:** 8 Mbps allows ~29 KB of JPEG per frame, so the bitrate set quality, and heavy scenes fell to Q20-40. The frame cap only matters once the bitrate allows ~13 Mbps or more.
+
+### Frame-size cap on the ESP (2026-11-05)
+Phone hotspot (Infinix, ESP at -55 dBm), new host loop (sender thread + frame spacing), 13.5 Mbps rate control, Q20-70, the 7 clips once per setting. The PC's sends hardly stalled this time (send 16.3-17.1 ms avg), so the host held 27.7-29.9 fps throughout. The ESP's USB serial dropped out twice (Tekken at 44 KB, the whole 40 KB pass), so those have host data only.
+
+| Clip | No cap | 44 KB | 40 KB (host only) | 36 KB |
+|---|---|---|---|---|
+| Forza Horizon 5 | Q69, 28.7 fps, 1.66 skips/s | Q67, 28.9 fps, 1.26 | Q61 | Q54, 29.6 fps, 0.07 |
+| Elden Ring | Q68, 28.6 fps, 1.51 | Q66, 29.5 fps, 0.91 | Q63 | Q57, 29.9 fps, 0.05 |
+| God of War | Q70, 29.4 fps, 0.61 | Q69, 29.7 fps, 0.63 | Q68 | Q65, 28.9 fps, 1.38 |
+| The Last of Us Part II (30 fps source) | Q69, 25.9 fps, 2.40 | Q66, 27.6 fps, 0.70 | Q63 | Q56, 27.0 fps, 1.32 |
+| NFS Heat | Q59, 27.5 fps, 2.65 | Q53, 29.5 fps, 0.57 | Q47 | Q39, 30.1 fps, 0.40 |
+| Cyberpunk 2077 | Q70, 30.3 fps, 0.09 | Q70, 30.3 fps, 0.07 | Q70 | Q70, 30.1 fps, 0.02 |
+| Tekken 8 (stress) | Q33, 27.1 fps, 3.14 | - | Q25 | Q21, 29.3 fps, 0.67 |
+
+Average of the five single-player clips (Forza, Elden Ring, God of War, TLOU2, NFS Heat):
+
+| Cap | Quality | Decoded fps | Skipped/s | Decode |
+|---|---|---|---|---|
+| none | 67 | 28.0 | 1.77 | 29.8 ms |
+| 44 KB | 64 | 29.0 | 0.81 | 29.1 ms |
+| 36 KB | 54 | 29.1 | 0.64 | 27.1 ms |
+
+- **44 KB halves the skips for 3 quality points**; 36 KB gains little more on average (0.64 vs. 0.81/s) for another 10 points. At 36 KB Forza, Elden Ring and NFS run at a full 30 fps, but God of War and TLOU2 skipped more than at 44 KB although they decoded faster (26.8-27.2 ms): those skips came from arrival timing, not decode time, so differences under ~1 skip/s between runs are partly noise.
+- **The ESP is now at ~29 of 30 fps on single-player games** with no loss (2 frames in TLOU2 without a cap, from 1 lost chunk), versus 26-28 fps with the old host.
+- **Default: 44 KB** for the ESP32-S3. The host-only prediction suggested 40 KB; on the device 44 KB already takes most of the gain.
 
 ### Internal RAM budget
 The S3 has ~220-235 KB of internal RAM for allocations once the code that needs it is placed. Measured in the stream build:
