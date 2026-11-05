@@ -3,6 +3,8 @@ build/
 
 /tests/.venv
 /tests/__pycache__/
+/tests/clips/
+/tests/results/
 # firmware (ESP-IDF): generated config + downloaded registry components; sdkconfig.defaults and dependencies.lock are committed
 /firmware/sdkconfig
 /firmware/sdkconfig.old

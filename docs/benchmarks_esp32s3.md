@@ -171,6 +171,9 @@ Average of the five single-player clips (Forza, Elden Ring, God of War, TLOU2, N
 - **The ESP is now at ~29 of 30 fps on single-player games** with no loss (2 frames in TLOU2 without a cap, from 1 lost chunk), versus 26-28 fps with the old host.
 - **Default: 44 KB** for the ESP32-S3. The host-only prediction suggested 40 KB; on the device 44 KB already takes most of the gain.
 
+### Laptop hotspot: frames arrive in clumps (2026-11-06)
+Windows Mobile Hotspot on the PC's Intel AC 3165 (2.4 GHz channel 6, ESP at -24 dBm) carries up to ~22.5 Mbps from the PC, the most of any network so far, but **every frame arrives with a ~54 ms hole in it** (median longest packet gap per second 54.3 ms, against 10.6 ms on a phone hotspot). It stays when the PC's own Wi-Fi connection is dropped, so it isn't the radio switching channels between the hotspot and its 5 GHz uplink; most likely the card's hotspot mode (Wi-Fi Direct group owner) leaves the channel on a schedule. Frames then complete in clumps and the ESP keeps only the newest: the full frame-cap suite decoded only 20-22 fps (8-10 skips/s) on every setting, with no loss, and replayed Elden Ring Q60 18.4 fps against 26.2 on the phone hotspot. Decoding also slowed by ~2 ms per frame, with receive bursts landing on top of it. **Not usable for benchmarks;** a phone hotspot or a router is.
+
 ### Internal RAM budget
 The S3 has ~220-235 KB of internal RAM for allocations once the code that needs it is placed. Measured in the stream build:
 

@@ -41,6 +41,11 @@ constexpr bool QUICK = true;  // only the 50/50 and 40/60 splits, PSRAM input on
 #else
 constexpr bool QUICK = false;
 #endif
+#if CONFIG_BENCH_FORMAT_PROBE
+constexpr bool FORMAT_PROBE = true;  // only the output-format probe (format_probe)
+#else
+constexpr bool FORMAT_PROBE = false;
+#endif
 
 // Where the JPEG being decoded lives. The output (a 768 KB framebuffer) is always in PSRAM.
 enum class InputMem { Psram, Internal };
@@ -677,6 +682,48 @@ bool start_decoders(bool whole_image = true) {
     return true;
 }
 
+#if CONFIG_BENCH_FORMAT_PROBE
+// Where the decoder's time goes. The same frames (restart-marker versions, as streamed) decoded whole on one core into
+// the PSRAM framebuffer (block mode only opens for RGB565), in the decoder's output formats: RGB565 - CbYCrY (packed
+// YUV 4:2:2, both 2 bytes per pixel) = colour conversion and RGB packing. (RGB888 would overflow the 768 KB
+// framebuffer.) How each grows with frame size = entropy (Huffman) decoding, which every format pays in full.
+void format_probe(const FrameStore& store, Buffers& b) {
+    struct Format {
+        jpeg_pixel_format_t type;
+        const char* name;
+    };
+    const Format formats[] = {{JPEG_PIXEL_FORMAT_RGB565_LE, "rgb565"}, {JPEG_PIXEL_FORMAT_CbYCrY, "cbycry"}};
+    std::printf("CSV,probe,format,frame,quality,kb,us\n");
+    for (const Format& fmt : formats) {
+        bool opened = true;
+        for (Worker& w : workers) {
+            if (w.decoder) jpeg_dec_close(w.decoder);
+            w.decoder = nullptr;
+            jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
+            config.output_type = fmt.type;
+            opened &= jpeg_dec_open(&config, &w.decoder) == JPEG_ERR_OK;
+        }
+        if (!opened) {
+            std::printf("[probe] %s can't be opened, skipped\n", fmt.name);
+            continue;
+        }
+        double sum_us = 0, sum_kb = 0;
+        int n = 0;
+        for (const BenchFrame& f : store.frames()) {
+            if (f.rst_len > JPEG_CAP || !store.read(f.rst_off, f.rst_len, b.rst)) continue;
+            const int64_t us = time_single(1, b.rst, f.rst_len, b.framebuffer, Output::Psram);
+            if (us < 0) continue;
+            std::printf("CSV,probe,%s,%s,%d,%.1f,%lld\n", fmt.name, f.name, f.quality, f.rst_len / 1024.0, static_cast<long long>(us));
+            sum_us += us;
+            sum_kb += f.rst_len / 1024.0;
+            n++;
+        }
+        std::printf("[probe] %-6s %2d frames, avg %5.1f KB: %5.1f ms per frame on one core\n", fmt.name, n, sum_kb / std::max(n, 1),
+                    sum_us / 1000.0 / std::max(n, 1));
+    }
+}
+#endif
+
 void decode_bench_run() {
     std::printf("\n[bench] esp_new_jpeg %s | CPU %d MHz | %dx%d -> RGB565_LE | median of %d runs%s\n",
                 esp_jpeg_get_version(), CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ, WIDTH, HEIGHT, REPS, QUICK ? " | QUICK mode" : "");
@@ -711,7 +758,7 @@ void decode_bench_run() {
     }
 
     // The internal-RAM input pass (full mode only) needs a frame-sized buffer in internal RAM as well
-    if (!QUICK) {
+    if (!QUICK && !FORMAT_PROBE) {
         b.internal_cap = biggest + SLICE_SLACK;
         b.internal = alloc_buffer(b.internal_cap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (!b.internal) {
@@ -726,6 +773,11 @@ void decode_bench_run() {
     }
 
     if (!start_decoders()) return;
+#if CONFIG_BENCH_FORMAT_PROBE
+    format_probe(store, b);
+    std::printf("[bench] done\n");
+    return;
+#endif
 
     std::printf("CSV,single,mem,frame,quality,kb,version,core,us\n");
     std::printf("CSV,single_out,mem,frame,quality,kb,output,us\n");

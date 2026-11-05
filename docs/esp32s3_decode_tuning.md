@@ -123,6 +123,46 @@ Two cores can at best halve one core's time. Where the rest goes, Q60, all games
 ## Follow-up: cache size after E3 (2026-11-02)
 Once Wi-Fi was in the build, internal RAM ran out (see [Over Wi-Fi](benchmarks_esp32s3.md#internal-ram-budget)), so the D-cache went back from 64 to 32 KB. With E3's strips + DMA the decoder's output no longer passes through the D-cache, and the bigger cache turned out to gain nothing: 2 cores 50/50, Dark Souls 3 Q60 20.0 ms (32 KB) vs. 19.9 ms (64 KB), Tekken 8 Q60 34.2 vs. 34.2 ms. So E2's D-cache step only mattered *before* E3; with E3, keep the 32 KB I-cache and 32 KB D-cache.
 
+## Where the decoder's time goes (2026-11-06)
+`esp_new_jpeg` is a closed library, so its stages can't be timed directly; the format probe (`bench/configs/probe.defaults`, Kconfig `BENCH_FORMAT_PROBE`) times the 48 stored frames (restart-marker versions) on one core in the output formats the decoder offers, and fits time against frame size. Strip mode only opens for RGB565, and the decoder has no grayscale or 4:2:0 output, so colour conversion is the only stage it can switch off.
+
+| One core | Fixed per frame | Per KB of JPEG | Q60 (42.5 KB) |
+|---|---|---|---|
+| RGB565, strips in internal RAM (no copy) | 28.4 ms | 0.44 ms | 47.3 ms |
+| RGB565, whole frame into PSRAM | 38.6 ms | 0.43 ms | 57.0 ms |
+| CbYCrY (YUV 4:2:2), whole frame into PSRAM | 34.0 ms | 0.43 ms | 52.4 ms |
+
+At Q60, in the strip path the stream uses:
+- **~40% grows with frame size** (0.44 ms/KB): entropy (Huffman) decoding and dequantising, the part the frame cap shrinks.
+- **~10% is colour conversion** (4.6 ms, the same at every quality): YCbCr to RGB565. A display that took YUV could skip it, but the SSD1963 takes RGB.
+- **~50% is fixed per-pixel work** (~24 ms): IDCT, chroma upsampling, writing the strips. It can't be reduced from outside the library.
+- Writing the whole frame to PSRAM instead of strips would add ~10 ms, which is what strips + DMA (E3) saves.
+
+So there's no cheap decoder-side win left: the frame cap already works on the one part that can be steered from outside, and the rest would take a decoder of our own (e.g. a SIMD IDCT and colour conversion with the S3's vector instructions), a much larger project with an uncertain gain over Espressif's already optimised code.
+
+## Reusing the previous frame: tested offline (2026-11-06)
+Since the decoder itself can't be made faster from outside, the other way to cut decode time is to decode less: send one global motion vector per frame plus only the 16x16 tiles the shifted previous frame doesn't predict. A one-off script (not kept) measured this on the gameplay clips at 800x480 / 30 fps (phase correlation for the vector, a tile reused when its mean absolute luma error is under 3; JPEG at Q60 differs from the source by ~2-4). Optimistic: the reference is the previous source frame, so the error that builds up in reused tiles isn't counted.
+
+| Clip (30 s) | Tiles reusable: no shift | global shift | better of the two per tile | Frames with >=50% reusable | Whole rows unchanged (20 s) |
+|---|---|---|---|---|---|
+| Forza Horizon 5 | 46% | 44% | 46% | 31% | |
+| Elden Ring | 54% | 53% | 56% | 50% | 4% |
+| Tekken 8 | 30% | 30% | 33% | 21% | |
+| Cyberpunk 2077 (interior) | 87% | 84% | 87% | 97% | 37% |
+| God of War | 52% | 52% | 57% | 57% | |
+| The Last of Us Part II | 65% | 67% | 70% | 74% | 11% |
+| NFS Heat | 30% | 29% | 32% | 6% | |
+| Dark Souls 3 | 29% | 32% | 36% | 19% | 2% |
+| Bloodborne | 37% | 36% | 40% | 28% | |
+| Cyberpunk 2077 (night drive) | 47% | 43% | 50% | 65% | 3% |
+| Batman: Arkham Knight (rainy night drive) | 22% | 21% | 25% | 1% | |
+
+- **The global vector adds almost nothing:** 0-7 points over plain "keep the tiles that didn't change". Driving zooms the picture out from the centre and orbit cameras move foreground and background differently, so one shift rarely fits; what does get reused is mostly what didn't move at all (sky, dark areas, HUD, slow scenes).
+- **Unchanged tiles are common** (22-87% per clip), **but whole unchanged rows are rare** (2-37%), and rows are all the receiver can skip with one restart marker per row. Tile-level skipping would need a different packing, e.g. the host packs just the changed tiles into a smaller JPEG plus a tile map and the receiver scatters them back (with the SSD1963, straight into the panel's windows).
+- **It helps least where it's needed most:** fast motion, the frames that decode slowest and get skipped, is where reuse drops (Arkham Knight, NFS: under 10% of frames reach 50%). So it would lower average decode time and bandwidth more than it would remove skips. Reused tiles also drift and need periodic refreshing.
+
+Verdict: the motion vector isn't worth a custom codec. Tile skipping with a packed-tile JPEG is the one variant with a real upside (mostly bandwidth and average load); worth a prototype only after the display path works.
+
 ## Conclusions
 1. **With E3, 30 fps at 800x480 holds through Q75 on average (33.0 fps), and Q60 reaches 36.9 fps, with Wi-Fi off.** The hardest content (Tekken 8, 63 KB at Q60) sits right at 30.0 fps; Q90 averages 26 fps.
 2. Out of the box, two cores reached 26.6 fps at Q60. Three changes got that to 36.9 fps (1.39x): decoder code in IRAM, the largest caches, and keeping the decoder's output out of PSRAM (strips + DMA). Each one cut traffic on the shared cache and external-memory bus.

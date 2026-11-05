@@ -14,4 +14,13 @@ menu "BitStream decode benchmark"
             Places all of esp_new_jpeg's code in internal instruction RAM (~75 KB) instead of executing it
             from flash through the instruction cache (16-32 KB, shared by both cores). See esp_new_jpeg_iram.lf.
 
+    config BENCH_FORMAT_PROBE
+        bool "Output-format probe only"
+        default n
+        help
+            Instead of the full benchmark, decode every stored frame on one core into internal-RAM strips (no
+            copy) in three output formats: RGB565, packed YUV 4:2:0 and grayscale. The differences show what
+            colour conversion and the chroma planes cost; how grayscale time grows with frame size shows the
+            entropy (Huffman) decoding. See docs/esp32s3_decode_tuning.md.
+
 endmenu

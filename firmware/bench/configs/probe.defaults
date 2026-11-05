@@ -1,0 +1,4 @@
+# Decode benchmark: output-format probe only (~3 min), see Kconfig BENCH_FORMAT_PROBE
+CONFIG_BENCH_FORMAT_PROBE=y
+# net_bench (always compiled in) reads per-core idle time, which needs run-time stats
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
