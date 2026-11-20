@@ -21,7 +21,7 @@ void print_usage(const char* prog_name) {
               << "  -max-q, --max-quality <int>    JPEG quality 1-100, the ceiling when rate control is on (default: 70)\n"
               << "  -min-q, --min-quality <int>    Rate control quality floor, below it FPS drops instead (default: 30)\n"
               << "  -b, --bitrate <Mbps>           Target bitrate incl. FEC parity, 0 = off / fixed quality (default: 13.5)\n"
-              << "  -fkb, --max-frame-kb <KB>      JPEG size cap for the receiver's decoder, 0 = off (default: 0; ESP32-S3: 44)\n"
+              << "  -fkb, --max-frame-kb <KB>      JPEG size cap for the receiver's decoder, 0 = off (default: 0; ESP32-S3: 40)\n"
               << "  -f, --fps <int>                Target FPS cap (default: 60)\n"
               << "  --no-pace                      Send each frame as one burst instead of pacing its packets\n"
               << "  --no-fec                       Don't send XOR parity packets (saves ~12% bandwidth, loses loss recovery)\n"

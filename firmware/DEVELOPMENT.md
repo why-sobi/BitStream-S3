@@ -434,6 +434,8 @@ CONFIG_BENCH_WIFI_PASSWORD="your password"
 ```
 and pass it last in `SDKCONFIG_DEFAULTS`. To switch networks, edit the file, delete that build directory's `sdkconfig` and rebuild (defaults only apply when `sdkconfig` is generated), or change "BitStream network benchmark" in menuconfig. The ESP's 2.4 GHz radio can't join 5 GHz-only networks. The PC must be on the same network: the PC tools send straight to the IP the ESP prints.
 
+On a network with several APs the ESP joins the strongest; if that AP gives no DHCP lease within 8 s it tries the next strongest, up to 4. For a network that won't lease to it, `CONFIG_BENCH_WIFI_STATIC_IP`, `CONFIG_BENCH_WIFI_GATEWAY` and `CONFIG_BENCH_WIFI_NETMASK` (same file) set a fixed address instead; check it's free first (ping it and look in `arp -a`). A network that filters unknown devices drops traffic to a fixed IP too (campus Wi-Fi, 2026-11-10).
+
 ### UDP receive benchmark
 ```powershell
 idf.py -B build-net -D SDKCONFIG=build-net/sdkconfig `
@@ -456,11 +458,11 @@ It needs the `frames` partition (section 9) for its start-up calibration: one st
 
 **Live benchmark with gameplay clips:** `tests/live_bench.py` runs the whole loop per host configuration: resets the ESP and logs its serial output, starts the host with the configuration's arguments, plays the clips fullscreen (`tests/clip_player.py`), then stops the host; `tests/live_report.py` turns the logs into per-clip and summary tables.
 ```powershell
-python tests/live_bench.py --ip <ESP IP> --serial COM3 nocap="-min-q 20" fkb44="-min-q 20 -fkb 44"   # ~8 min per configuration
+python tests/live_bench.py --ip <ESP IP> --serial COM3 nocap="-min-q 20" fkb40="-min-q 20 -fkb 40"   # ~8 min per configuration (7 clips by default)
 python tests/live_report.py tests/results/<run folder>
-python tests/live_bench.py --ip 127.0.0.1 nocap="-min-q 20" fkb44="-min-q 20 -fkb 44"                # host only: quality and size per setting
+python tests/live_bench.py --ip 127.0.0.1 nocap="-min-q 20" fkb40="-min-q 20 -fkb 40"                # host only: quality and size per setting
 ```
-Clips live in `tests/clips/<name>/clip60s.mp4` and results in `tests/results/` (both git-ignored); `tests/make_clips.py` rebuilds the clips from their YouTube sources (needs `yt-dlp` and ffmpeg). Keep the PC untouched while it runs (the player window stays on top and the host captures the primary monitor), and the ESP on a cable that won't drop out: a serial error is written into the ESP log and that pass loses its ESP numbers. Not on the PC's own Windows hotspot: it delivers frames in clumps (see the ESP benchmarks).
+Clips live in `tests/clips/<name>/clip60s.mp4` and results in `tests/results/` (both git-ignored); `tests/make_clips.py` rebuilds the clips from their YouTube sources (needs `yt-dlp` and ffmpeg). Keep the PC untouched while it runs (the player window stays on top and the host captures the primary monitor; the script keeps the display from turning off, since capture fails on the lock screen), and the ESP on a cable that won't drop out: a serial error is written into the ESP log and that pass loses its ESP numbers. Not on the PC's own Windows hotspot: it delivers frames in clumps (see the ESP benchmarks).
 
 ### Internal RAM: the constraint
 Decoder code in IRAM, caches, 4 strip buffers (102 KB) and Wi-Fi (~70 KB) only just fit; the stream build leaves ~14 KB. Things that made it fit (all in `stream.defaults` or the code), in order of value: D-cache 32 KB instead of 64 (no decode cost with strips + DMA), only the strip decoders opened, the receive/controller task stacks in PSRAM (`xTaskCreatePinnedToCoreWithCaps(..., MALLOC_CAP_SPIRAM)`), lwIP's code in flash, Wi-Fi/lwIP dynamic buffers in PSRAM (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`). Watch the `internal RAM free` lines at start-up after any change.

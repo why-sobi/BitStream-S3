@@ -11,6 +11,20 @@ menu "BitStream network benchmark"
         string "Wi-Fi password"
         default ""
 
+    config BENCH_WIFI_STATIC_IP
+        string "Fixed IP address (empty: DHCP)"
+        default ""
+        help
+            For networks that won't lease an address to the board. Pick a free address on the network's subnet.
+
+    config BENCH_WIFI_GATEWAY
+        string "Gateway with a fixed IP"
+        default ""
+
+    config BENCH_WIFI_NETMASK
+        string "Netmask with a fixed IP"
+        default "255.255.255.0"
+
     config BENCH_NET_PORT
         int "UDP port to listen on"
         default 5001

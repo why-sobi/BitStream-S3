@@ -29,10 +29,11 @@ struct __attribute__((packed)) BlastHeader {
 
 EventGroupHandle_t wifi_bits;
 constexpr EventBits_t GOT_IP = BIT0;
+volatile bool switching_ap = false; // connect_wifi() is moving to another AP: don't reconnect on the disconnect
 
 void on_event(void*, esp_event_base_t base, int32_t id, void*) {
     if (base == WIFI_EVENT && (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED)) {
-        esp_wifi_connect();
+        if (!switching_ap) esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(wifi_bits, GOT_IP);
     }
@@ -63,15 +64,59 @@ bool connect_wifi() {
     // Scan every channel and join the strongest AP: on a multi-AP network the default joins the first one heard
     cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    if (std::strlen(CONFIG_BENCH_WIFI_STATIC_IP) > 0) { // the netif posts GOT_IP itself on association
+        esp_netif_dhcpc_stop(netif);
+        esp_netif_ip_info_t fixed = {};
+        fixed.ip.addr = esp_ip4addr_aton(CONFIG_BENCH_WIFI_STATIC_IP);
+        fixed.gw.addr = esp_ip4addr_aton(CONFIG_BENCH_WIFI_GATEWAY);
+        fixed.netmask.addr = esp_ip4addr_aton(CONFIG_BENCH_WIFI_NETMASK);
+        esp_netif_set_ip_info(netif, &fixed);
+        std::printf("[net] fixed IP %s (no DHCP)\n", CONFIG_BENCH_WIFI_STATIC_IP);
+    }
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_set_config(WIFI_IF_STA, &cfg);
     esp_wifi_start();
     esp_wifi_set_ps(WIFI_PS_NONE); // power save off: otherwise the radio sleeps between beacons and packets queue up
 
     std::printf("[net] joining \"%s\" ...\n", CONFIG_BENCH_WIFI_SSID);
-    if (!(xEventGroupWaitBits(wifi_bits, GOT_IP, pdFALSE, pdTRUE, pdMS_TO_TICKS(20000)) & GOT_IP)) {
-        std::printf("[net] couldn't join within 20 s\n");
-        return false;
+    // Some APs of a multi-AP network associate but never answer DHCP (seen on campus): after 8 s without an IP,
+    // move to the strongest AP of the same network not tried yet
+    uint8_t tried[4][6] = {};
+    int n_tried = 0;
+    while (!(xEventGroupWaitBits(wifi_bits, GOT_IP, pdFALSE, pdTRUE, pdMS_TO_TICKS(8000)) & GOT_IP)) {
+        wifi_ap_record_t cur = {};
+        if (esp_wifi_sta_get_ap_info(&cur) == ESP_OK && n_tried < 4) std::memcpy(tried[n_tried++], cur.bssid, 6);
+        if (n_tried >= 4) {
+            std::printf("[net] couldn't join: no IP from %d APs\n", n_tried);
+            return false;
+        }
+        wifi_scan_config_t scan = {};
+        scan.ssid = cfg.sta.ssid;
+        uint16_t n = 0;
+        wifi_ap_record_t aps[16];
+        if (esp_wifi_scan_start(&scan, true) == ESP_OK) {
+            n = 16;
+            esp_wifi_scan_get_ap_records(&n, aps);
+        }
+        const wifi_ap_record_t* best = nullptr;
+        for (int i = 0; i < n; i++) {
+            bool seen = false;
+            for (int t = 0; t < n_tried; t++) seen |= std::memcmp(aps[i].bssid, tried[t], 6) == 0;
+            if (!seen && (!best || aps[i].rssi > best->rssi)) best = &aps[i];
+        }
+        if (!best) {
+            std::printf("[net] no IP and no other AP to try\n");
+            return false;
+        }
+        std::printf("[net] no IP after 8 s, trying AP %02x:%02x:%02x:%02x:%02x:%02x (channel %d, %d dBm)\n", best->bssid[0],
+                    best->bssid[1], best->bssid[2], best->bssid[3], best->bssid[4], best->bssid[5], best->primary, best->rssi);
+        switching_ap = true;
+        esp_wifi_disconnect();
+        cfg.sta.bssid_set = true;
+        std::memcpy(cfg.sta.bssid, best->bssid, 6);
+        esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        switching_ap = false;
+        esp_wifi_connect();
     }
     esp_netif_ip_info_t ip = {};
     esp_netif_get_ip_info(netif, &ip);

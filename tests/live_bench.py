@@ -110,6 +110,9 @@ def main():
     if any(len(c) != 2 for c in configs):
         sys.exit('configs are tag="host args"')
     print(f"logs in {out}", flush=True)
+    if sys.platform == "win32":  # keep the display on: when it blanks or locks after the idle timeout, capture fails
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000002 | 0x00000001)  # CONTINUOUS | DISPLAY | SYSTEM
     for tag, host_args in configs:
         run_config(args, tag, host_args, out)
 

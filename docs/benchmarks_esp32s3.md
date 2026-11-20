@@ -169,10 +169,65 @@ Average of the five single-player clips (Forza, Elden Ring, God of War, TLOU2, N
 
 - **44 KB halves the skips for 3 quality points**; 36 KB gains little more on average (0.64 vs. 0.81/s) for another 10 points. At 36 KB Forza, Elden Ring and NFS run at a full 30 fps, but God of War and TLOU2 skipped more than at 44 KB although they decoded faster (26.8-27.2 ms): those skips came from arrival timing, not decode time, so differences under ~1 skip/s between runs are partly noise.
 - **The ESP is now at ~29 of 30 fps on single-player games** with no loss (2 frames in TLOU2 without a cap, from 1 lost chunk), versus 26-28 fps with the old host.
-- **Default: 44 KB** for the ESP32-S3. The host-only prediction suggested 40 KB; on the device 44 KB already takes most of the gain.
+- **Default: 44 KB** for the ESP32-S3 at the time. The host-only prediction suggested 40 KB; on this hotspot 44 KB already took most of the gain. **Changed to 40 KB** after the Ethernet run ([2026-11-20](#router-pc-on-ethernet-2026-11-20)): on a clean network 40 KB holds a steady 30 fps.
 
 ### Laptop hotspot: frames arrive in clumps (2026-11-06)
 Windows Mobile Hotspot on the PC's Intel AC 3165 (2.4 GHz channel 6, ESP at -24 dBm) carries up to ~22.5 Mbps from the PC, the most of any network so far, but **every frame arrives with a ~54 ms hole in it** (median longest packet gap per second 54.3 ms, against 10.6 ms on a phone hotspot). It stays when the PC's own Wi-Fi connection is dropped, so it isn't the radio switching channels between the hotspot and its 5 GHz uplink; most likely the card's hotspot mode (Wi-Fi Direct group owner) leaves the channel on a schedule. Frames then complete in clumps and the ESP keeps only the newest: the full frame-cap suite decoded only 20-22 fps (8-10 skips/s) on every setting, with no loss, and replayed Elden Ring Q60 18.4 fps against 26.2 on the phone hotspot. Decoding also slowed by ~2 ms per frame, with receive bursts landing on top of it. **Not usable for benchmarks;** a phone hotspot or a router is.
+
+### Home router, PC on Wi-Fi (2026-11-20)
+A home router (2.4 GHz channel 3, 20 MHz, 13 other networks in range, 5 of them overlapping), the PC and the ESP both on its Wi-Fi (PC link 72 Mbps at 99% signal, ESP at -50 to -54 dBm). The PC pushes ~37 Mbps of UDP to the router, against ~13 on the hotspots and campus, but every packet then crosses the air a second time to the ESP. Same host and firmware as on 11-05, 13.5 Mbps rate control, Q20-70, the 7 clips plus Dark Souls 3, Bloodborne, Cyberpunk driving and Arkham Knight (11 clips, ~12 min per setting). (Campus Wi-Fi, tried first with the PC on Ethernet, no longer gives the ESP an address: no DHCP lease from any AP of either open network, and a fixed IP associated but got no traffic. It filters the device now.)
+
+Average of the five single-player clips (Forza, Elden Ring, God of War, TLOU2, NFS Heat):
+
+| Cap | Host fps | Quality | Decoded fps | Skipped/s | Decode | Lost frames (5 clips) |
+|---|---|---|---|---|---|---|
+| none | 26.9 | 67 | 25.3 | 2.23 | 29.9 ms | 12 |
+| 44 KB | 23.3 | 65 | 22.6 | 1.03 | 28.8 ms | 48 |
+| 40 KB | 26.6 | 60 | 25.3 | 1.87 | 28.3 ms | 3 |
+| 36 KB | 27.8 | 54 | 27.7 | 0.72 | 27.0 ms | 4 |
+
+Per clip (decoded fps, quality):
+
+| Clip | No cap | 44 KB | 40 KB | 36 KB |
+|---|---|---|---|---|
+| Forza Horizon 5 | 25.3, Q69 | 22.9, Q67 | 25.1, Q62 | 29.2, Q54 |
+| Elden Ring | 23.6, Q68 | 24.2, Q66 | 24.4, Q63 | 25.5, Q57 |
+| God of War | 29.2, Q70 | 26.1, Q69 | 27.3, Q68 | 27.2, Q65 |
+| TLOU2 (30 fps source) | 23.5, Q69 | 23.2, Q67 | 22.4, Q62 | 27.0, Q56 |
+| NFS Heat | 25.0, Q59 | 16.6, Q54 | 27.3, Q47 | 29.4, Q39 |
+| Cyberpunk 2077 (dark interior) | 28.9, Q70 | 29.0, Q70 | 28.8, Q70 | 28.6, Q70 |
+| Dark Souls 3 | 28.5, Q69 | 24.8, Q68 | 25.5, Q67 | 28.6, Q64 |
+| Bloodborne | 25.7, Q67 | 26.2, Q64 | 27.5, Q61 | 28.0, Q56 |
+| Cyberpunk 2077 (night driving) | 26.9, Q50 | 23.3, Q44 | 26.7, Q37 | 28.8, Q30 |
+| Arkham Knight (night driving, rain) | 29.7, Q70 | 22.1, Q70 | 29.6, Q69 | 28.4, Q67 |
+| Tekken 8 (stress) | 26.6, Q33 | 21.6, Q29 | 29.2, Q25 | 29.8, Q21 |
+
+- **No better than a phone hotspot, because the PC's sends still stall.** Sends stalled for 300-1000 ms several times a minute, and the ESP's receive gaps match them, so the host managed 23-28 fps and the ESP got ~25 fps against ~29 on the Infinix hotspot. The router's headroom doesn't help a Wi-Fi PC on a crowded 2.4 GHz channel.
+- **The air changed between passes more than the caps did.** The 44 KB pass ran during the worst stalls (host 17-27 fps, 48 frames lost), so it reads worse than no cap; the 36 KB pass, 25 minutes later, had few (host 26-29 fps). Compare the caps through the 11-05 run; this one only says the ESP decodes ~96-99% of what arrives at every cap.
+- **36 KB nearly reached 30 fps** (27.7 decoded, 0.72 skips/s) but costs 13 quality points, and the night-driving clips fall to Q30-37 at 36-40 KB: their rain, lights and fine detail compress badly. Arkham Knight, Dark Souls 3 and the Cyberpunk interior stay at Q64-70 at every cap.
+- **Test harness:** the first attempt lost ~4 of the 11 clips per pass: Windows turned the display off after 10 minutes without input, and screen capture was denied (`0x80070005`) until the PC was unlocked. Earlier suites had 7 clips and stayed under 10 minutes. `live_bench.py` now keeps the display on for the run.
+
+### Router, PC on Ethernet (2026-11-20)
+The same router and clips, the PC now on Ethernet to it (100 Mbps link; 1.0 ms ping to the router, 80 Mbps UDP sent without strain), the ESP on its Wi-Fi at -37 to -50 dBm. The only wireless hop left is router to ESP. Three settings, 11 clips each, no capture or serial problems.
+
+| Cap | Host fps | Quality | Decoded fps | Skipped/s | Decode | Lost frames (11 clips) | Send max |
+|---|---|---|---|---|---|---|---|
+| none | 29.4 | 63 | 28.8 | 1.15 | 28.9 ms | 0 | 30 ms |
+| 44 KB | 29.5 | 61 | 29.4 | 0.62 | 28.3 ms | 0 | 21 ms |
+| 40 KB | 29.5 | 57 | 27.9 | 1.94 | 29.1 ms | 157 (NFS Heat 141) | 26 ms |
+
+The 40 KB pass hit a radio disruption during GoW, TLOU2 and above all NFS Heat: the host sent normally (sends under 22 ms) and RSSI stayed at -37 to -43 dBm, but packet gaps of 300-600 ms and bursts of up to 30 lost chunks hit the router-to-ESP hop, likely other traffic on the channel. Over the 8 clips no pass had trouble with (Forza, Elden Ring, Cyberpunk interior, Dark Souls 3, Bloodborne, Cyberpunk driving, Arkham Knight, Tekken):
+
+| Cap | Quality | Decoded fps | Skipped/s | Frames the ESP received but skipped |
+|---|---|---|---|---|
+| none | 62.0 | 29.0 | 1.20 | ~4% |
+| 44 KB | 59.8 | 29.6 | 0.62 | ~2% |
+| **40 KB** | 56.6 | **30.0** | **0.25** | **<1%** |
+
+- **The PC's Wi-Fi was the bottleneck:** on Ethernet the host loses only ~2% of its 30 ticks (the clips' own frame timing: TLOU2 is a 30 fps source, the rest play on a separate clock), its sends never stall (max 20-30 ms against 300-1000 ms on Wi-Fi), packet gaps inside a frame stay at ~10 ms, and no frame is lost in the two undisturbed passes.
+- **With the network clean, the decoder is the only limit left**, and the cap sets how often it overruns: 4% of frames skipped with no cap, 2% at 44 KB, under 1% at 40 KB. **New default: 40 KB** (30.0 fps, about 3 quality points under 44 KB). Even Tekken holds 30 fps at 40 KB (Q25).
+- **The 2.4 GHz air is the remaining risk:** one disruption in ~35 minutes cost NFS Heat half its frames for a minute, beyond what FEC repairs (1 chunk in 8). Receiver feedback to the host (status, next steps) is what would let the stream back off through it.
+- **Clip caveat:** the Elden Ring clip includes a death and a loading screen around 20-35 s (black, then a static screen), so its averages are a little easier than continuous gameplay; at Q63 an open-grass frame from it is ~42 KB, over the 40 KB cap.
 
 ### Internal RAM budget
 The S3 has ~220-235 KB of internal RAM for allocations once the code that needs it is placed. Measured in the stream build:
