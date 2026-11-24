@@ -35,6 +35,8 @@ CLIPS = {
     "12_bloodborne":  ("https://www.youtube.com/watch?v=zEHwAaJOWXI", 1500, "Bloodborne, Yharnam streets"),
     "13_cyberdrive":  ("https://www.youtube.com/watch?v=_KhNS46VK8M", 600, "Cyberpunk 2077, driving through Night City at night, no HUD"),
     "14_arkhamknight": ("https://www.youtube.com/watch?v=TOJGn88cyVc", 120, "Batman: Arkham Knight, Batmobile in rainy Gotham at night, no HUD"),
+    "15_lol":         ("https://www.youtube.com/watch?v=WjCM1CHug3k", 600, "League of Legends, ARAM (MOBA: small units, effects, dense HUD; shop open ~20-25 s, dead ~36-45 s)"),
+    "16_dota2":       ("https://www.youtube.com/watch?v=pIqINYWDLwc", 300, "Dota 2, competitive match (MOBA; mostly still camera, little motion ~20-33 s)"),
 }
 
 

@@ -19,7 +19,7 @@ Back to the [README](../README.md).
 
 **Open problems:**
 - ~~Frames lost in bursts above ~8-9 Mbps while decoding~~ **not reproduced** (2026-11-02 evening): on two hotspots, the same PSRAM-buffer build lost no chunk in replayed decode/receive-only A/B phases up to 12.7 Mbps or in ~17 minutes of live gameplay streaming. Most likely the hotspot link at the time. Unverified above ~13 Mbps: a Wi-Fi PC on a hotspot can't send faster.
-- **Decoding is now the limit:** rate control holds heavy games at ~50 KB/frame on the wire (~44 KB JPEG), which decodes in ~31-32 ms under receive load, so the ESP shows 26-28 of 30 fps (about 1 frame/s skipped).
+- **Decoding is the limit, held in check by the frame cap:** decode time follows frame size, and skips follow decode time (27-29 ms: 1-3% skipped, 32 ms: ~9%). The 40 KB cap keeps average decode at 27-29 ms, so single-player games and MOBAs decode ~29.8 of 30 fps; competitive games still skip ~3% ([16 clips, 2026-11-24](benchmarks_esp32s3.md#router-pc-on-ethernet-16-clips-2026-11-24)).
 - **Internal RAM is tight with the decoder in IRAM** (14 KB left). With the decoder's code in flash (costs 0.3-1.6 ms per frame now) and Wi-Fi buffers internal, 95 KB stays free.
 
 **Known limitations:**
@@ -39,14 +39,21 @@ Back to the [README](../README.md).
 | **Adaptive split from moving averages** | Fixed 50/50 can't follow content or Wi-Fi load; the balancer recovers 85-88% of the best possible split under load, for ~1 µs of work per row. |
 | **No blur or bilateral filter before encoding** | Same size saving as lowering quality, but visibly worse (blur smears text and faces; bilateral smears low-contrast coloured text and flattens texture). Frame size is controlled through quality only ([test](benchmarks_esp32s3.md#rejected-blurring-before-encoding-2026-11-01)). |
 
-## What needs testing next
-1. **Above 13.5 Mbps on a router with the PC on Ethernet** (setup works since 2026-11-20, so far only run at the 13.5 Mbps cap): the raw UDP ceiling, then the stream at 15-20 Mbps, to confirm reception holds where a hotspot can't go. Adopt "decoder in flash, Wi-Fi buffers internal" for the RAM headroom (no reception difference seen).
-2. **Faster decoding on the ESP:** at ~44 KB of JPEG per frame decoding takes ~31-32 ms under receive load, just over the 33 ms budget, and it, not the network, now limits heavy games to 26-28 fps. First step built: a JPEG size cap on the host (`--max-frame-kb`). Measured on the ESP ([results](benchmarks_esp32s3.md#frame-size-cap-on-the-esp-2026-11-05)): 44 KB halves skips on single-player games (1.77 to 0.81/s, ~29 of 30 fps) for 3 quality points; with the PC on Ethernet ([results](benchmarks_esp32s3.md#router-pc-on-ethernet-2026-11-20)) **40 KB holds 30.0 fps (0.25 skips/s)** for another ~3, so the default is now 40 KB. Then: where the time goes per stage (Huffman vs. IDCT vs. colour conversion), and whether the output format/strip size can shave the fixed part.
-3. ~~**Host loop:** a fixed tick grid and a separate send thread~~ done, plus frame spacing ([results](benchmarks_host.md#host-loop-over-a-real-wi-fi-uplink-2026-11-02)); still to repeat on a stall-heavy uplink.
-4. **Receiver feedback to the host:** loss and frame-time reports so rate control can back off before the link collapses (it collapses above ~20 Mbps on the hotspot) or the ESP falls behind.
-5. **Host:** ~~restart markers for Quick Sync~~ done (one per MCU row, checked on the first frame); still to do: `nvjpegEncoderParamsSetRestartInterval` + output check for nvJPEG, resync on a sequence restart in `ports.py`. ~~Frame-size budget~~ built (`--max-frame-kb`); 40 KB for the ESP32-S3 (measured, item 2).
-6. **A better network:** a router with the PC on Ethernet, then 40 MHz; then **real games** instead of gameplay videos.
-7. **Display:** the ILI9341 first, then the real panel, within the RAM that's left.
+## What the benchmarks tell us (2026-11-24)
+- **End to end works at 30 fps** with the PC on Ethernet and the 40 KB cap: over 16 clips the ESP decodes 29.7 fps on average, skipping 1.3% of received frames; single-player games 29.8 fps (0.7% skipped). The host misses ~1.5% of its ticks, a test artifact (the clips play on a clock not synced to capture).
+- **The ESP's decode speed is the limit,** not the network. A frame decodes in ~25 ms (dark or 2D scenes) to ~32 ms (busy 44 KB frames) against a 33 ms budget, and skips start once the average passes ~29 ms, because frames don't arrive evenly. The decoder itself has no cheap wins left ([where the time goes](esp32s3_decode_tuning.md)).
+- **The frame cap is the lever, and it costs quality only where scenes are busy:** at 40 KB single-player games average Q61 (5 points under uncapped), MOBAs Q47, shooters Q39 (Tekken Q25). Dark scenes and 2D stay at Q69-70. Sample frames looked acceptable even at Tekken's Q25.
+- **The network is fine with the PC on Ethernet**, except for rare 2.4 GHz disruptions: one in ~35 minutes on 11-20 cost NFS Heat half its frames for a minute; none in ~50 minutes on 11-24. The PC's own Wi-Fi is not usable for testing (send stalls of 300-1000 ms).
+- **A single fixed cap is a compromise:** 40 KB costs easy-but-detailed games quality they don't need to give up when the ESP has slack, and isn't quite enough for shooters. The ESP knows its decode time and skips; the host doesn't.
+
+## Next moves (in order)
+1. **Receiver feedback and an adaptive cap (no new hardware needed):** the ESP reports decode time, skips and lost chunks to the host about once a second (to `HOST_INPUT_PORT` 8090, which `protocol.hpp` already reserves for "input/telemetry from clients"). The host lowers the frame cap when average decode passes ~28 ms or skips rise, raises it when there's slack, and drops bitrate during loss bursts like the one on 11-20. This replaces the fixed 40 KB with "as much quality as this game allows at 30 fps" and handles disruptions. Test with the same 16-clip suite against fixed 40 KB.
+2. **Display path, once the PCB/SSD1963 arrives:** each frame is 768 KB to push over the panel's parallel bus. That transfer has to overlap decoding (strip by strip, DMA, as the strips already do into PSRAM) or it eats the last few ms of slack. Measure decode + display together at 30 fps first, then V-Sync (roadmap). The ILI9341 can test the strip-to-panel path before then.
+3. **Real games instead of gameplay videos,** on the PC with the GTX 1660 Super: needs nvJPEG restart markers first (`nvjpegEncoderParamsSetRestartInterval` + output check), then checks capture and encode under real GPU load.
+4. **RAM headroom for the display:** decoder code in flash and Wi-Fi buffers internal (costs 0.3-1.6 ms decode, frees ~80 KB internal RAM). Decide once the display's buffer needs are known.
+5. **Lower priority:** bitrate above 13.5 Mbps (decode-bound, so little to gain); 40 MHz channels; `ports.py` resync on a sequence restart.
+
+Done since 11-02: host loop (sender thread, tick grid, frame spacing); frame-size cap (40 KB default for the ESP32-S3); restart markers for Quick Sync; router + Ethernet test setup; 16-clip benchmark harness (`tests/live_bench.py`).
 
 ## Roadmap
 - **ESP32-S3 receiver:** receive, repair, split, decode, display.

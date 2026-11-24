@@ -25,7 +25,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOST = ROOT / "build" / "host" / "BitStreamer-S3-Host.exe"
-DEFAULT_CLIPS = ["1_forza", "3_eldenring", "5_cyberpunk", "8_gow", "9_tlou2", "10_nfsheat", "4_tekken"]
+DEFAULT_CLIPS = ["1_forza", "3_eldenring", "5_cyberpunk", "8_gow", "9_tlou2", "10_nfsheat", "11_darksouls3", "12_bloodborne",
+                 "13_cyberdrive", "14_arkhamknight", "7_hollowknight", "15_lol", "16_dota2", "2_cod", "6_fortnite", "4_tekken"]
 
 
 def stamp(line):

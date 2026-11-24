@@ -208,26 +208,157 @@ Per clip (decoded fps, quality):
 - **Test harness:** the first attempt lost ~4 of the 11 clips per pass: Windows turned the display off after 10 minutes without input, and screen capture was denied (`0x80070005`) until the PC was unlocked. Earlier suites had 7 clips and stayed under 10 minutes. `live_bench.py` now keeps the display on for the run.
 
 ### Router, PC on Ethernet (2026-11-20)
-The same router and clips, the PC now on Ethernet to it (100 Mbps link; 1.0 ms ping to the router, 80 Mbps UDP sent without strain), the ESP on its Wi-Fi at -37 to -50 dBm. The only wireless hop left is router to ESP. Three settings, 11 clips each, no capture or serial problems.
+The same router and clips, the PC now on Ethernet to it (100 Mbps link; 1.0 ms ping to the router, 80 Mbps UDP sent without strain), the ESP on its Wi-Fi at -37 to -50 dBm. The only wireless hop left is router to ESP. Three settings, 11 clips each, 13.5 Mbps rate control, Q20-70, no capture or serial problems.
 
-| Cap | Host fps | Quality | Decoded fps | Skipped/s | Decode | Lost frames (11 clips) | Send max |
-|---|---|---|---|---|---|---|---|
-| none | 29.4 | 63 | 28.8 | 1.15 | 28.9 ms | 0 | 30 ms |
-| 44 KB | 29.5 | 61 | 29.4 | 0.62 | 28.3 ms | 0 | 21 ms |
-| 40 KB | 29.5 | 57 | 27.9 | 1.94 | 29.1 ms | 157 (NFS Heat 141) | 26 ms |
+**Reading the fps numbers:** the host and the ESP each count frames on their own one-second clock, so the ESP's received fps runs up to ~0.5 above what the host reports sending (30.2 vs. 29.7). The tables therefore give each stage's drop as a share of its own input: the host against its 30 ticks, the ESP's skips against the frames it received whole.
 
-The 40 KB pass hit a radio disruption during GoW, TLOU2 and above all NFS Heat: the host sent normally (sends under 22 ms) and RSSI stayed at -37 to -43 dBm, but packet gaps of 300-600 ms and bursts of up to 30 lost chunks hit the router-to-ESP hop, likely other traffic on the channel. Over the 8 clips no pass had trouble with (Forza, Elden Ring, Cyberpunk interior, Dark Souls 3, Bloodborne, Cyberpunk driving, Arkham Knight, Tekken):
+Per clip (average quality, ESP decoded fps, % of received frames the ESP skipped):
 
-| Cap | Quality | Decoded fps | Skipped/s | Frames the ESP received but skipped |
-|---|---|---|---|---|
-| none | 62.0 | 29.0 | 1.20 | ~4% |
-| 44 KB | 59.8 | 29.6 | 0.62 | ~2% |
-| **40 KB** | 56.6 | **30.0** | **0.25** | **<1%** |
+| Clip | No cap | 44 KB | 40 KB |
+|---|---|---|---|
+| Forza Horizon 5 | Q69, 28.8 fps, 5% | Q67, 29.4 fps, 2% | Q61, 29.9 fps, 0% |
+| Elden Ring | Q68, 28.9 fps, 5% | Q66, 29.4 fps, 3% | Q63, 29.2 fps, 4% |
+| Cyberpunk 2077 (dark interior) | Q70, 30.4 fps, 0% | Q70, 30.2 fps, 0% | Q70, 30.3 fps, 0% |
+| God of War | Q70, 29.7 fps, 2% | Q69, 29.7 fps, 2% | Q68, 27.4 fps, 9%, 7 lost* |
+| TLOU2 (30 fps source) | Q69, 27.1 fps, 2% | Q66, 27.6 fps, 2% | Q62, 26.3 fps, 7%, 9 lost* |
+| NFS Heat | Q59, 28.2 fps, 6% | Q54, 29.4 fps, 3% | Q47, 13.8 fps, 52%, 141 lost* |
+| Dark Souls 3 | Q69, 29.7 fps, 1% | Q68, 30.1 fps, 1% | Q67, 30.1 fps, 0% |
+| Bloodborne | Q67, 28.9 fps, 4% | Q64, 29.7 fps, 2% | Q61, 30.2 fps, 0% |
+| Cyberpunk 2077 (night driving) | Q50, 28.0 fps, 7% | Q44, 29.3 fps, 3% | Q37, 30.0 fps, 0% |
+| Arkham Knight (night driving, rain) | Q70, 30.1 fps, 0% | Q70, 30.3 fps, 0% | Q69, 30.0 fps, 1% |
+| Tekken 8 (stress) | Q33, 27.4 fps, 10% | Q29, 28.6 fps, 5% | Q25, 30.1 fps, 0% |
 
-- **The PC's Wi-Fi was the bottleneck:** on Ethernet the host loses only ~2% of its 30 ticks (the clips' own frame timing: TLOU2 is a 30 fps source, the rest play on a separate clock), its sends never stall (max 20-30 ms against 300-1000 ms on Wi-Fi), packet gaps inside a frame stay at ~10 ms, and no frame is lost in the two undisturbed passes.
-- **With the network clean, the decoder is the only limit left**, and the cap sets how often it overruns: 4% of frames skipped with no cap, 2% at 44 KB, under 1% at 40 KB. **New default: 40 KB** (30.0 fps, about 3 quality points under 44 KB). Even Tekken holds 30 fps at 40 KB (Q25).
+\* A radio disruption on the router-to-ESP hop during the 40 KB pass: the host sent normally (sends under 22 ms) and RSSI stayed at -37 to -43 dBm, but packet gaps of 300-600 ms and bursts of up to 30 lost chunks hit the ESP, likely other traffic on the channel. Lost frames are missing from the ESP's decoded fps and its skip % too.
+
+Summary, where each stage drops frames:
+
+| Cap | Clips | Quality | Host: ticks without a frame sent | Lost in the air | ESP: received but skipped | Decode |
+|---|---|---|---|---|---|---|
+| none | all 11 | 63 | 1.9% | 0 | 3.8% | 28.9 ms |
+| 44 KB | all 11 | 61 | 1.6% | 0 | 2.1% | 28.3 ms |
+| 40 KB | all 11 | 57 | 1.7% | 157 frames (disruption) | 6.5% | 29.1 ms |
+| none | 8 undisturbed | 62 | 1.2% | 0 | 4.0% | 28.8 ms |
+| 44 KB | 8 undisturbed | 60 | 1.0% | 0 | 2.0% | 28.2 ms |
+| **40 KB** | 8 undisturbed | 57 | **1.0%** | **0** | **0.8%** | 27.5 ms |
+
+The 8 undisturbed clips are those no pass had trouble with (all but GoW, TLOU2 and NFS Heat), so all three caps compare on the same air.
+
+- **The PC's Wi-Fi was the bottleneck:** on Ethernet the host misses only 1-2% of its 30 ticks (the clips' own timing: TLOU2 is a 30 fps source, the rest play on a clock not synced to capture), its sends never stall (max 20-30 ms against 300-1000 ms on Wi-Fi), packet gaps inside a frame stay at ~10 ms, and no frame is lost in the two undisturbed passes.
+- **With the network clean, the decoder is the only limit left**, and the cap sets how often it overruns: 4% of received frames skipped with no cap, 2% at 44 KB, under 1% at 40 KB. **New default: 40 KB**, about 3 quality points under 44 KB. End to end that is ~98% of the 30 ticks decoded, and the ~1% the host misses is a test artifact (a game renders more often than the clips change).
+- **Per game at 40 KB**, every undisturbed clip runs at a full 30 fps with 0-1% skipped, except Elden Ring (4%: open grass is its heaviest content, ~42 KB at Q63). Quality spans Q25 (Tekken) to Q70 (dark scenes); the single-player games sit at Q61-70 except NFS Heat (Q47) and Cyberpunk night driving (Q37).
 - **The 2.4 GHz air is the remaining risk:** one disruption in ~35 minutes cost NFS Heat half its frames for a minute, beyond what FEC repairs (1 chunk in 8). Receiver feedback to the host (status, next steps) is what would let the stream back off through it.
-- **Clip caveat:** the Elden Ring clip includes a death and a loading screen around 20-35 s (black, then a static screen), so its averages are a little easier than continuous gameplay; at Q63 an open-grass frame from it is ~42 KB, over the 40 KB cap.
+- **Clip caveat:** the Elden Ring clip includes a death and a loading screen around 20-35 s (black, then a static screen), so its averages are a little easier than continuous gameplay.
+
+### Router, PC on Ethernet, 16 clips (2026-11-24)
+The setup of 11-20 (PC on Ethernet, ESP on the router's 2.4 GHz Wi-Fi, now at -26 to -32 dBm), with the suite grown to 16 clips: the 11 of 11-20 plus Hollow Knight (2D), two MOBAs (League of Legends, Dota 2) and two more competitive shooters (CoD Black Ops 6, Fortnite). 13.5 Mbps rate control, Q20-70, three settings of ~17 minutes each. A clean run: no capture or serial problems and no radio disruption, only scattered single lost frames (11-14 per 16-minute pass).
+
+Per game at the **40 KB default** (host: fps sent and stream bitrate; ESP: fps decoded, decode time, share of received frames skipped, frames lost, longest packet gap inside a frame). The ESP counts on its own one-second clock, so its fps can read a few tenths above the host's; skipped % is against what it received:
+
+| Game | Quality (range) | JPEG | Host fps | Mbps | Decoded fps | Decode | Skipped | Lost frames | Gap |
+|---|---|---|---|---|---|---|---|---|---|
+| Forza Horizon 5 | 61 (46-70) | 36.8 KB | 29.5 | 10.2 | 29.4 | 28.7 ms | 2.0% | 1 | 9 ms |
+| Elden Ring | 63 (40-70) | 35.1 KB | 29.8 | 9.8 | 30.0 | 28.3 ms | 0.7% | 2 | 12 ms |
+| Cyberpunk 2077 (dark interior) | 70 (68-70) | 24.7 KB | 29.8 | 7.0 | 30.3 | 23.1 ms | 0.0% | 0 | 10 ms |
+| God of War | 68 (49-70) | 32.6 KB | 29.7 | 9.1 | 30.1 | 26.9 ms | 0.3% | 1 | 10 ms |
+| TLOU2 (30 fps source) | 63 (54-70) | 35.9 KB | 27.9 | 9.4 | 28.3 | 28.2 ms | 0.4% | 2 | 10 ms |
+| NFS Heat | 47 (28-68) | 36.6 KB | 29.6 | 10.2 | 29.9 | 28.3 ms | 0.5% | 1 | 10 ms |
+| Dark Souls 3 | 67 (47-70) | 31.0 KB | 29.6 | 8.7 | 30.1 | 26.5 ms | 0.6% | 0 | 10 ms |
+| Bloodborne | 61 (38-70) | 35.3 KB | 29.6 | 9.9 | 30.0 | 28.3 ms | 1.2% | 0 | 11 ms |
+| Cyberpunk 2077 (night driving) | 37 (30-52) | 37.2 KB | 29.6 | 10.4 | 29.9 | 28.5 ms | 0.9% | 1 | 13 ms |
+| Arkham Knight (night driving, rain) | 69 (56-70) | 33.0 KB | 29.8 | 9.2 | 30.2 | 26.9 ms | 0.4% | 0 | 11 ms |
+| Hollow Knight (2D) | 70 (69-70) | 30.5 KB | 29.6 | 8.5 | 30.0 | 25.8 ms | 0.5% | 0 | 11 ms |
+| League of Legends (MOBA) | 42 (34-54) | 37.2 KB | 29.8 | 10.4 | 29.9 | 29.0 ms | 1.4% | 0 | 9 ms |
+| Dota 2 (MOBA) | 52 (34-65) | 37.5 KB | 29.5 | 10.5 | 29.7 | 29.2 ms | 1.5% | 0 | 10 ms |
+| CoD Black Ops 6 (stress) | 44 (28-70) | 36.8 KB | 29.7 | 10.3 | 29.8 | 28.9 ms | 1.7% | 0 | 10 ms |
+| Fortnite (stress) | 48 (39-70) | 36.9 KB | 29.8 | 10.3 | 29.5 | 28.9 ms | 2.6% | 1 | 17 ms |
+| Tekken 8 (stress) | 25 (21-32) | 37.3 KB | 29.5 | 10.3 | 28.2 | 29.6 ms | 6.0% | 2 | 34 ms |
+
+Per game at **44 KB** (same columns):
+
+| Game | Quality (range) | JPEG | Host fps | Mbps | Decoded fps | Decode | Skipped | Lost frames | Gap |
+|---|---|---|---|---|---|---|---|---|---|
+| Forza Horizon 5 | 67 (54-70) | 39.8 KB | 29.5 | 11.1 | 27.4 | 30.5 ms | 9.3% | 3 | 18 ms |
+| Elden Ring | 66 (46-70) | 37.3 KB | 29.7 | 10.4 | 29.2 | 29.2 ms | 3.5% | 1 | 11 ms |
+| Cyberpunk 2077 (dark interior) | 70 (70-70) | 24.7 KB | 29.8 | 7.0 | 30.2 | 23.2 ms | 0.3% | 0 | 12 ms |
+| God of War | 69 (57-70) | 33.3 KB | 29.5 | 9.3 | 29.7 | 27.2 ms | 1.0% | 0 | 10 ms |
+| TLOU2 (30 fps source) | 67 (60-70) | 38.2 KB | 27.8 | 9.9 | 27.6 | 29.1 ms | 2.5% | 2 | 10 ms |
+| NFS Heat | 54 (33-70) | 40.4 KB | 29.5 | 11.2 | 29.3 | 29.8 ms | 2.7% | 1 | 10 ms |
+| Dark Souls 3 | 68 (54-70) | 31.7 KB | 29.6 | 8.8 | 29.8 | 26.6 ms | 1.0% | 1 | 10 ms |
+| Bloodborne | 65 (45-70) | 37.1 KB | 29.7 | 10.4 | 29.6 | 29.0 ms | 2.7% | 0 | 10 ms |
+| Cyberpunk 2077 (night driving) | 44 (36-61) | 41.2 KB | 29.6 | 11.4 | 29.1 | 29.9 ms | 3.3% | 1 | 11 ms |
+| Arkham Knight (night driving, rain) | 70 (63-70) | 33.2 KB | 29.8 | 9.3 | 30.1 | 27.0 ms | 0.5% | 1 | 10 ms |
+| Hollow Knight (2D) | 70 (70-70) | 30.5 KB | 29.8 | 8.6 | 30.2 | 25.7 ms | 0.2% | 0 | 8 ms |
+| League of Legends (MOBA) | 49 (40-61) | 40.9 KB | 29.7 | 11.4 | 28.7 | 30.5 ms | 4.9% | 0 | 9 ms |
+| Dota 2 (MOBA) | 58 (40-70) | 41.4 KB | 29.6 | 11.5 | 28.8 | 30.6 ms | 4.8% | 2 | 9 ms |
+| CoD Black Ops 6 (stress) | 50 (32-70) | 40.3 KB | 29.6 | 11.2 | 28.9 | 30.3 ms | 4.2% | 1 | 11 ms |
+| Fortnite (stress) | 55 (45-70) | 40.5 KB | 29.9 | 11.4 | 29.2 | 30.2 ms | 3.6% | 0 | 9 ms |
+| Tekken 8 (stress) | 29 (25-37) | 40.9 KB | 29.9 | 11.5 | 28.9 | 30.5 ms | 5.0% | 0 | 8 ms |
+
+Per game with **no cap** (same columns):
+
+| Game | Quality (range) | JPEG | Host fps | Mbps | Decoded fps | Decode | Skipped | Lost frames | Gap |
+|---|---|---|---|---|---|---|---|---|---|
+| Forza Horizon 5 | 69 (60-70) | 41.3 KB | 29.6 | 11.5 | 28.6 | 30.4 ms | 5.1% | 2 | 11 ms |
+| Elden Ring | 68 (52-70) | 38.6 KB | 29.8 | 10.8 | 28.8 | 29.8 ms | 5.4% | 1 | 12 ms |
+| Cyberpunk 2077 (dark interior) | 70 (70-70) | 24.7 KB | 28.9 | 6.7 | 29.5 | 23.1 ms | 0.1% | 0 | 10 ms |
+| God of War | 70 (62-70) | 33.6 KB | 29.4 | 9.3 | 29.6 | 27.3 ms | 1.2% | 1 | 8 ms |
+| TLOU2 (30 fps source) | 69 (65-70) | 39.8 KB | 27.4 | 10.2 | 27.1 | 29.6 ms | 2.9% | 1 | 8 ms |
+| NFS Heat | 59 (37-70) | 43.3 KB | 29.8 | 12.1 | 28.5 | 30.9 ms | 6.2% | 0 | 8 ms |
+| Dark Souls 3 | 69 (60-70) | 32.5 KB | 29.9 | 9.1 | 29.9 | 27.0 ms | 1.6% | 0 | 10 ms |
+| Bloodborne | 67 (51-70) | 38.4 KB | 29.5 | 10.7 | 28.9 | 29.5 ms | 3.8% | 0 | 7 ms |
+| Cyberpunk 2077 (night driving) | 50 (42-67) | 44.5 KB | 29.6 | 12.3 | 28.0 | 30.9 ms | 6.5% | 1 | 11 ms |
+| Arkham Knight (night driving, rain) | 70 (67-70) | 33.3 KB | 29.8 | 9.3 | 30.3 | 27.0 ms | 0.2% | 0 | 8 ms |
+| Hollow Knight (2D) | 70 (70-70) | 30.6 KB | 29.8 | 8.6 | 30.2 | 25.6 ms | 0.0% | 2 | 8 ms |
+| League of Legends (MOBA) | 55 (45-66) | 44.3 KB | 29.7 | 12.3 | 27.5 | 31.8 ms | 8.8% | 1 | 9 ms |
+| Dota 2 (MOBA) | 63 (45-70) | 44.5 KB | 29.7 | 12.4 | 27.5 | 32.0 ms | 9.4% | 0 | 12 ms |
+| CoD Black Ops 6 (stress) | 55 (36-70) | 43.5 KB | 29.8 | 12.1 | 27.9 | 31.6 ms | 7.7% | 1 | 10 ms |
+| Fortnite (stress) | 60 (52-70) | 43.5 KB | 29.9 | 12.2 | 27.9 | 31.5 ms | 8.2% | 0 | 11 ms |
+| Tekken 8 (stress) | 33 (28-42) | 44.4 KB | 29.8 | 12.4 | 26.5 | 32.6 ms | 12.5% | 4 | 14 ms |
+
+All three caps side by side (average quality, ESP decoded fps, % of received frames the ESP skipped):
+
+| Clip | No cap | 44 KB | 40 KB |
+|---|---|---|---|
+| Forza Horizon 5 | Q69, 28.6 fps, 5% | Q67, 27.4 fps, 9% | Q61, 29.4 fps, 2% |
+| Elden Ring | Q68, 28.8 fps, 5% | Q66, 29.2 fps, 4% | Q63, 30.0 fps, 1% |
+| Cyberpunk 2077 (dark interior) | Q70, 29.5 fps, 0% | Q70, 30.2 fps, 0% | Q70, 30.3 fps, 0% |
+| God of War | Q70, 29.6 fps, 1% | Q69, 29.7 fps, 1% | Q68, 30.1 fps, 0% |
+| TLOU2 (30 fps source) | Q69, 27.1 fps, 3% | Q67, 27.6 fps, 2% | Q63, 28.3 fps, 0% |
+| NFS Heat | Q59, 28.5 fps, 6% | Q54, 29.3 fps, 3% | Q47, 29.9 fps, 0% |
+| Dark Souls 3 | Q69, 29.9 fps, 2% | Q68, 29.8 fps, 1% | Q67, 30.1 fps, 1% |
+| Bloodborne | Q67, 28.9 fps, 4% | Q65, 29.6 fps, 3% | Q61, 30.0 fps, 1% |
+| Cyberpunk 2077 (night driving) | Q50, 28.0 fps, 7% | Q44, 29.1 fps, 3% | Q37, 29.9 fps, 1% |
+| Arkham Knight (night driving, rain) | Q70, 30.3 fps, 0% | Q70, 30.1 fps, 1% | Q69, 30.2 fps, 0% |
+| Hollow Knight (2D) | Q70, 30.2 fps, 0% | Q70, 30.2 fps, 0% | Q70, 30.0 fps, 1% |
+| League of Legends (MOBA) | Q55, 27.5 fps, 9% | Q49, 28.7 fps, 5% | Q42, 29.9 fps, 1% |
+| Dota 2 (MOBA) | Q63, 27.5 fps, 9% | Q58, 28.8 fps, 5% | Q52, 29.7 fps, 1% |
+| CoD Black Ops 6 (stress) | Q55, 27.9 fps, 8% | Q50, 28.9 fps, 4% | Q44, 29.8 fps, 2% |
+| Fortnite (stress) | Q60, 27.9 fps, 8% | Q55, 29.2 fps, 4% | Q48, 29.5 fps, 3% |
+| Tekken 8 (stress) | Q33, 26.5 fps, 13% | Q29, 28.9 fps, 5% | Q25, 28.2 fps, 6% |
+
+By game type (host: ticks without a frame sent; ESP: received frames skipped):
+
+| Games | Cap | Quality | JPEG | Decode | Host misses | ESP skips | Decoded fps |
+|---|---|---|---|---|---|---|---|
+| Single-player + 2D (11) | none | 66 | 36.4 KB | 28.3 ms | 2.0% | 3.0% | 29.0 |
+| | 44 KB | 64 | 35.2 KB | 27.9 ms | 1.7% | 2.5% | 29.3 |
+| | **40 KB** | 61 | 33.5 KB | 27.2 ms | 1.7% | **0.7%** | **29.8** |
+| MOBA (2) | none | 59 | 44.4 KB | 31.9 ms | 1.0% | 9.1% | 27.5 |
+| | 44 KB | 54 | 41.1 KB | 30.6 ms | 1.1% | 4.9% | 28.7 |
+| | **40 KB** | 47 | 37.4 KB | 29.1 ms | 1.2% | **1.4%** | **29.8** |
+| Competitive (CoD, Fortnite, Tekken) | none | 50 | 43.8 KB | 31.9 ms | 0.6% | 9.5% | 27.4 |
+| | 44 KB | 45 | 40.6 KB | 30.3 ms | 0.8% | 4.3% | 29.0 |
+| | **40 KB** | 39 | 37.0 KB | 29.2 ms | 1.0% | **3.4%** | **29.2** |
+| All 16 | none | 62 | 38.8 KB | 29.4 ms | 1.6% | 5.0% | 28.5 |
+| | 44 KB | 59 | 37.0 KB | 28.7 ms | 1.4% | 3.1% | 29.2 |
+| | **40 KB** | 55 | 34.7 KB | 27.8 ms | 1.5% | **1.3%** | **29.7** |
+
+- **Repeats 11-20 on more games: 40 KB holds ~30 fps.** Every single-player clip decodes 28.3-30.3 fps at 40 KB with 0-2% skipped (TLOU2's 28.3 is its 30 fps source). Without a cap the same games skip 3% on average and up to 6.5% (NFS Heat, Cyberpunk driving).
+- **Skips follow decode time, and decode time follows frame size:** averaged per game type and cap, decodes of 27-29 ms skip 1-3%, 30-31 ms 4-5%, 32 ms 9% (MOBAs and shooters uncapped, ~44 KB frames). The decoder needs a few ms of slack under the 33 ms budget because frames don't arrive evenly; the 40 KB cap keeps average decode at 27-29 ms.
+- **The cap's price is quality in busy scenes:** the single-player games lose 5 points (66 to 61), the MOBAs 12 (LoL drops to Q42: dense HUD and many small units), the shooters 11 (CoD Q44, Fortnite Q48, Tekken Q25). Dark scenes, Arkham Knight and Hollow Knight stay at Q69-70 and never touch the cap.
+- **Hollow Knight (2D) is the easiest content so far:** 30.6 KB at Q70, 25.7 ms, 0-0.5% skipped at every setting.
+- **Competitive games still skip 3.4% at 40 KB** (Tekken 6%, Fortnite 2.6%): their frames sit right at the cap most of the time, so decode stays ~29 ms with less slack. Not the target use; a lower cap for them would trade more quality.
+- **The network was quiet this time:** packet gaps inside a frame stayed at ~8-12 ms (Tekken at 40 KB peaked at 34 ms), and 11-14 lost frames per pass are single frames, not the minute-long disruption of 11-20. Host sends never exceeded 47 ms.
 
 ### Internal RAM budget
 The S3 has ~220-235 KB of internal RAM for allocations once the code that needs it is placed. Measured in the stream build:

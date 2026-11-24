@@ -458,7 +458,7 @@ It needs the `frames` partition (section 9) for its start-up calibration: one st
 
 **Live benchmark with gameplay clips:** `tests/live_bench.py` runs the whole loop per host configuration: resets the ESP and logs its serial output, starts the host with the configuration's arguments, plays the clips fullscreen (`tests/clip_player.py`), then stops the host; `tests/live_report.py` turns the logs into per-clip and summary tables.
 ```powershell
-python tests/live_bench.py --ip <ESP IP> --serial COM3 nocap="-min-q 20" fkb40="-min-q 20 -fkb 40"   # ~8 min per configuration (7 clips by default)
+python tests/live_bench.py --ip <ESP IP> --serial COM3 nocap="-min-q 20" fkb40="-min-q 20 -fkb 40"   # ~17 min per configuration (16 clips by default)
 python tests/live_report.py tests/results/<run folder>
 python tests/live_bench.py --ip 127.0.0.1 nocap="-min-q 20" fkb40="-min-q 20 -fkb 40"                # host only: quality and size per setting
 ```
