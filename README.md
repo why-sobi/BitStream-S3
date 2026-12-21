@@ -58,3 +58,5 @@ Requirements, options and the network simulator: [building and running](docs/bui
 | [Restart markers](docs/restart_markers.md) | How a frame is split for two cores, and what the encoders need to do |
 | [Display options](docs/screen.md) | 5"+ 800x480 panel options and their interfaces |
 | [Firmware development](firmware/DEVELOPMENT.md) | ESP-IDF setup, build, flash, the decode benchmark, tuning techniques |
+
+### Required Notice: Copyright 2026 why-sobi (https://github.com/why-sobi)
