@@ -59,4 +59,7 @@ Requirements, options and the network simulator: [building and running](docs/bui
 | [Display options](docs/screen.md) | 5"+ 800x480 panel options and their interfaces |
 | [Firmware development](firmware/DEVELOPMENT.md) | ESP-IDF setup, build, flash, the decode benchmark, tuning techniques |
 
-### Required Notice: Copyright 2026 why-sobi (https://github.com/why-sobi)
+## License
+Source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE) ([canonical text](https://polyformproject.org/licenses/noncommercial/1.0.0)). Personal/noncommercial DIY use is allowed; commercial products or OEM integration require a separate license from the author.
+
+Required Notice: Copyright 2026 why-sobi (https://github.com/why-sobi)
